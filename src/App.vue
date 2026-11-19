@@ -10,6 +10,8 @@ import SelectionBox from './components/SelectionBox.vue'
 import GlobalPanel from './components/GlobalPanel.vue'
 import LightPanel from './components/LightPanel.vue'
 import CameraPanel from './components/CameraPanel.vue'
+import PolyPanel from './components/PolyPanel.vue'
+import BrushCursor from './components/BrushCursor.vue'
 import { initEngine } from './three/engine'
 import { store } from './state'
 
@@ -45,12 +47,14 @@ function initEngineOnDemand() {
     <TransformBox />
   </div>
 
-  <input ref="file" type="file" accept=".glb,.hdr,.zip,image/*" multiple hidden @change="onPickFiles" />
+  <input ref="file" type="file" accept=".glb,.hdr,.zip,.3dmat,image/*" multiple hidden @change="onPickFiles" />
 
+  <BrushCursor />
   <CameraPanel />
   <LightPanel />
 
   <div id="panel" class="box" v-show="store.panelVisible">
+    <PolyPanel />
     <SelectionBox />
     <GlobalPanel />
   </div>

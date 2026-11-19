@@ -35,6 +35,7 @@ export function addModel(ctx: LoaderCtx, file: File, pos: THREE.Vector3, sv?: an
       const b = new THREE.Box3().setFromObject(m), s = b.getSize(new THREE.Vector3()), c = b.getCenter(new THREE.Vector3())
       const k = /_real\.glb$/i.test(file.name) ? 1 : 2 / Math.max(s.x, s.y, s.z, 1e-6)
       m.scale.multiplyScalar(k)
+      root.userData.normK = k // import scale-to-fit factor; export divides it out so files keep their original size
       m.position.set(-c.x * k, -b.min.y * k, -c.z * k)
       root.position.copy(pos)
       if (sv) {

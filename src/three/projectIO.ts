@@ -4,6 +4,7 @@ import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js'
 import { setStatus, store } from '../state'
 import { addImage, addModel } from './loaders'
 import { capturePose, applyPose } from './boneEditor'
+import * as polyKit from './polyKit'
 
 /**
  * Project save / load (.zip with project.json + models + env) and scene
@@ -75,6 +76,18 @@ export async function saveProject(e: IOCtx) {
   const z = new JSZip(), P: any = { v: 1, models: [], lights: [], env: null }, saved: any = {}
   e.objs.forEach((r: any, i) => {
     const u = r.userData, m = r.children[0]
+    // poly objects: topology + params + painted material names as JSON (maps live in materials.3dmat)
+    if (u.poly) {
+      const fn = 'models/' + i + '.poly.json'
+      z.file(fn, polyKit.polyToJSON(r))
+      const entry: any = {
+        file: fn, poly: true, name: u.name,
+        p: r.position.toArray(), q: r.quaternion.toArray(), s: r.scale.toArray(),
+        ip: [0, 0, 0], is: [1, 1, 1], mode: u.mode || 'pbr', cast: u.cast ?? true, mip: true,
+      }
+      P.models.push(entry)
+      return
+    }
     const fn = saved[u.key] || (saved[u.key] = u.img ? 'models/' + i + '_' + u.img.name.replace(/[^\w.-]/g, '_') : 'models/' + i + '.glb')
     if (!z.file(fn)) z.file(fn, u.img || u.buf)
     P.models.push({
@@ -96,7 +109,7 @@ export async function saveProject(e: IOCtx) {
   const shc = e.camMode ? { p: e.camera.position, t: e.controls.target, f: e.fTarget, lens: +store.lens, blur: +store.blur } : e.shot
   P.shot = shc && { p: shc.p.toArray(), t: shc.t.toArray(), f: shc.f, lens: shc.lens, blur: shc.blur }
   z.file('project.json', JSON.stringify(P))
-  await dl(await z.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } }), 'project.zip')
+  await dl(await z.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } }), '3dcraft.zip')
   ;(e as any).history.dirty = false
 }
 
@@ -110,6 +123,7 @@ export async function loadProject(e: IOCtx, file: File) {
   ;[...e.objs].forEach(x => e.remove(x))
   ;[...e.lgt].forEach(x => e.remove(x))
   for (const m of P.models) {
+    if (m.poly) { await addPolyIO(e, m, z); continue }
     const u8 = await z.file(m.file).async('uint8array')
     await (m.img ? addImageIO : addModelIO)(e, m, u8)
   }
@@ -148,6 +162,19 @@ export async function loadProject(e: IOCtx, file: File) {
 }
 
 // restore helpers — feed the saved state back through the normal importers
+async function addPolyIO(e: any, m: any, z: any) {
+  const d = JSON.parse(await z.file(m.file).async('string'))
+  const root = polyKit.makeCube(new THREE.Vector3())
+  root.userData.name = m.name
+  root.userData.cast = m.cast ?? true
+  root.userData.mode = m.mode || 'pbr'
+  root.position.fromArray(m.p); root.quaternion.fromArray(m.q); root.scale.fromArray(m.s)
+  polyKit.deserializePoly(root, d)
+  e.scene.add(root); e.objs.push(root)
+  e.applyAll()
+  store.hint = false
+  if (e.objs.length === 1) e.frame(root)
+}
 function addModelIO(e: any, m: any, u8: Uint8Array) {
   return addModel(e, new File([u8 as any], m.name + '.glb'), new THREE.Vector3(), {
     p: m.p, q: m.q, s: m.s, ip: m.ip, is: m.is, name: m.name, mode: m.mode, cast: m.cast, mip: m.mip, key: m.file,
@@ -159,28 +186,82 @@ function addImageIO(e: any, m: any, u8: Uint8Array) {
   })
 }
 
-export function exportGLB(e: any) {
-  if (!e.objs.length && !e.lgt.length) return setStatus('Nothing to export')
+const tick = () => new Promise<void>(r => setTimeout(r, 30))
+
+/**
+ * Export the SELECTED object only (nothing selected = whole scene).
+ *  - poly objects are baked: displaced geometry, new per-face UVs, painted
+ *    materials baked into one albedo + one roughness texture
+ *  - imported models are written back at their ORIGINAL file size (the
+ *    import-time fit-to-2-units scale is divided out)
+ */
+export async function exportGLB(e: any) {
+  const sel = e.sel && !e.sel.isLight ? e.sel : null
+  const targets: any[] = sel ? [sel] : e.objs
+  if (!targets.length && !(sel === null && e.lgt.length)) return setStatus('Nothing to export')
+  setStatus('Exporting…')
+  await tick()
   e.tc.detach()
-  const s = e.sel
-  e.meshes().forEach((o: any) => (o.material = o.userData.orig))
-  const xl = e.lgt.map((c: any, i: number) => {
-    const t = c.userData.ltype, I = c.userData.off ? c.userData.I : c.intensity
-    const n: any = t === 'point' ? new THREE.PointLight(c.color, I, c.distance)
-      : t === 'spot' ? new THREE.SpotLight(c.color, I, c.distance, c.angle, c.penumbra)
-      : new THREE.DirectionalLight(c.color, I)
-    n.name = t + ' light ' + (i + 1)
-    n.decay = 2
-    n.position.copy(c.position)
-    n.quaternion.copy(c.quaternion)
-    if (n.target) { n.add(n.target); n.target.position.set(0, 0, -1) }
-    return n
-  })
-  new (GLTFExporter as any)().parse([...e.objs, ...xl], (res: any) => {
+  const restore: (() => void)[] = []
+  const nodes: any[] = []
+  try {
+    for (const r of targets) {
+      if (r.userData.poly) {
+        const { geo, albedo, rough } = polyKit.bakePoly(r)
+        const tex = (c: HTMLCanvasElement) => {
+          const t = new THREE.CanvasTexture(c)
+          t.flipY = false          // UVs are written in glTF convention (v runs down the image)
+          t.format = THREE.RGBFormat // → exported as JPEG
+          t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping
+          return t
+        }
+        const ta = tex(albedo); ta.encoding = THREE.sRGBEncoding
+        const mat = new THREE.MeshStandardMaterial({ map: ta, roughnessMap: tex(rough), roughness: 1, metalness: 0 })
+        const mesh = new THREE.Mesh(geo, mat)
+        mesh.name = r.userData.name
+        const g = new THREE.Group()
+        g.name = r.userData.name
+        g.add(mesh)
+        g.position.copy(r.position); g.quaternion.copy(r.quaternion); g.scale.copy(r.scale)
+        nodes.push(g)
+        continue
+      }
+      // swap in the original PBR materials, restore afterwards
+      const swapped: [any, any][] = []
+      r.traverse((o: any) => { if (o.isMesh && o.userData.orig) { swapped.push([o, o.material]); o.material = o.userData.orig } })
+      restore.push(() => swapped.forEach(([o, m]) => (o.material = m)))
+      const k = r.userData.normK
+      if (k && k !== 1) {
+        const m = r.children[0], sc = m.scale.clone(), ps = m.position.clone()
+        m.scale.multiplyScalar(1 / k); m.position.multiplyScalar(1 / k)
+        restore.push(() => { m.scale.copy(sc); m.position.copy(ps) })
+      }
+      nodes.push(r)
+    }
+    if (!sel) {
+      e.lgt.forEach((c: any, i: number) => {
+        const t = c.userData.ltype, I = c.userData.off ? c.userData.I : c.intensity
+        const n: any = t === 'point' ? new THREE.PointLight(c.color, I, c.distance)
+          : t === 'spot' ? new THREE.SpotLight(c.color, I, c.distance, c.angle, c.penumbra)
+          : new THREE.DirectionalLight(c.color, I)
+        n.name = t + ' light ' + (i + 1)
+        n.decay = 2
+        n.position.copy(c.position)
+        n.quaternion.copy(c.quaternion)
+        if (n.target) { n.add(n.target); n.target.position.set(0, 0, -1) }
+        nodes.push(n)
+      })
+    }
+    const name = (sel ? String(sel.userData.name || 'model').replace(/[^\w.-]/g, '_') : '3dcraft_scene') + '.glb'
+    await new Promise<void>((res, rej) =>
+      new (GLTFExporter as any)().parse(nodes, (out: any) => { save(out, name).then(res, rej) }, { binary: true, onlyVisible: true }))
+  } catch (err: any) {
+    setStatus('Export failed: ' + (err && err.message || err))
+  } finally {
+    restore.forEach(f => f())
     e.applyAll()
-    s && e.att()
-    save(res, 'scene.glb')
-  }, { binary: true, onlyVisible: true })
+    sel && e.att()
+  }
 }
 
 // store holds the display mode for the *selected* object; project mode is global

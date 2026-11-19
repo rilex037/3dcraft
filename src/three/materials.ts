@@ -13,6 +13,7 @@ export const countTris = (r: any): number =>
   (r.userData.tris = (() => {
     let n = 0
     r.traverse((o: any) => {
+      if (o.userData && o.userData.skipTri) return
       const g = o.isMesh && o.geometry
       if (g) n += g.index ? g.index.count / 3 : g.attributes.position ? g.attributes.position.count / 3 : 0
     })

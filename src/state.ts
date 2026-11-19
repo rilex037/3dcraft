@@ -53,6 +53,18 @@ export interface AppState {
   // light panel
   light: LightPanelState | null
 
+  // poly toolkit (selected poly object)
+  polyVisible: boolean
+  poly: { face: number | null; faceCount: number; tess: number; uvTile: string; dispScale: string; rough: string; scale: string; editing: boolean; paint: boolean; mat: string; mask: string; brush: number }
+  /** material library names (from materials.3dmat) + 64px thumbnail URLs (same order, '' = none) */
+  mats: string[]
+  matThumbs: string[]
+  /** blend mask names + thumbnail URLs; poly.mask '' = no mask */
+  masks: string[]
+  maskThumbs: string[]
+  /** screen-space brush outline (client px), driven by the engine */
+  brushCursor: { x: number; y: number; show: boolean }
+
   // bone posing (skinned models)
   boneEdit: { available: boolean; active: boolean; selBone: string | null }
 
@@ -65,6 +77,7 @@ export interface AppState {
   panelVisible: boolean
   global: {
     wire: boolean
+    snap: boolean
     grid: boolean
     lightsOn: boolean
     shadow: boolean
@@ -107,6 +120,14 @@ export const store = reactive<AppState>({
 
   light: null,
 
+  polyVisible: false,
+  poly: { face: null, faceCount: 0, tess: 1, uvTile: '1', dispScale: '0.03', rough: '0.8', scale: '0', editing: false, paint: false, mat: '', mask: '', brush: 120 },
+  mats: [],
+  matThumbs: [],
+  masks: [],
+  maskThumbs: [],
+  brushCursor: { x: 0, y: 0, show: false },
+
   boneEdit: { available: false, active: false, selBone: null },
 
   camMode: false,
@@ -116,6 +137,7 @@ export const store = reactive<AppState>({
   panelVisible: true,
   global: {
     wire: false,
+    snap: true,
     grid: true,
     lightsOn: true,
     shadow: true,

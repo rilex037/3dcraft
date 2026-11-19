@@ -7,24 +7,25 @@ const eng = () => getEngine()
 
 function onMode(e: Event) {
   const v = (e.target as HTMLSelectElement).value
-  if (eng().sel && !eng().sel.isLight) {
-    eng().sel.userData.mode = v
+  const t = eng().multi.filter((o: any) => !o.isLight)
+  if (t.length) {
+    t.forEach((o: any) => (o.userData.mode = v))
     eng().applyAll()
   }
 }
 function onCast() {
   const e = eng()
-  if (!e.sel || e.sel.isLight) return
-  e.sel.userData.cast = store.selCast
-  e.sel.traverse((o: any) => { if (o.isMesh) o.castShadow = e.sel.userData.cast })
+  const t = e.multi.filter((o: any) => !o.isLight)
+  if (!t.length) return
+  t.forEach((r: any) => { r.userData.cast = store.selCast; r.traverse((o: any) => { if (o.isMesh) o.castShadow = store.selCast }) })
   e.commit()
   e.history.dirty = true
 }
 function onMip() {
   const e = eng()
-  if (!e.sel || e.sel.isLight) return
-  e.sel.userData.mip = store.selMip
-  setMip(e.sel, e.sel.userData.mip)
+  const t = e.multi.filter((o: any) => !o.isLight)
+  if (!t.length) return
+  t.forEach((r: any) => { r.userData.mip = store.selMip; setMip(r, store.selMip) })
   e.commit()
   e.history.dirty = true
 }

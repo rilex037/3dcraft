@@ -32,8 +32,8 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocPointer, 
 const eng = () => getEngine()
 const undo = () => eng().undo()
 const redo = () => eng().redo()
-const duplicate = () => { const e = eng(); if (e.sel) e.sel.isLight ? e.cloneLight(e.sel) : e.cloneObj(e.sel) }
-const del = () => { const e = eng(); if (e.sel) { e.remove(e.sel); e.commit() } }
+const duplicate = () => eng().duplicateSelection()
+const del = () => eng().deleteSelection()
 const clear = () => { const e = eng(); [...e.objs].forEach(x => e.remove(x)); e.commit() }
 const addL = (t: LightType) => { const e = eng(); const p = e.controls.target.clone(); p.x += 2; p.y += 3; e.addLight(t, p) }
 const frameSel = () => eng().frame(eng().sel)
@@ -70,6 +70,7 @@ const frameSel = () => eng().frame(eng().sel)
         <button @click="addL('directional')">Sun light</button>
         <button @click="addL('point')">Point light</button>
         <button @click="addL('spot')">Spot light</button>
+        <button @click="eng().createCube()">Block mesh</button>
       </div>
     </div>
     <!-- View -->

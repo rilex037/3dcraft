@@ -37,3 +37,7 @@ hr{border:0;border-top:1px solid var(--line);margin:10px 0}
 #shotbtn{position:absolute;right:8px;bottom:calc(8px + env(safe-area-inset-bottom,0px));width:auto;padding:8px 14px;z-index:6}
 #hint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;color:#a1a1aa;font-size:17px;text-align:center;padding:0 20px}
 body.drag #wrap{outline:3px dashed var(--acc);outline-offset:-8px}
+
+#polypanel{padding:2px 0 6px}
+.filebtn{display:inline-block;padding:5px 8px;border:1px solid var(--line);border-radius:4px;cursor:pointer;font-size:12px}
+.filebtn:hover{background:var(--hover,#ffffff10)}
