@@ -5,12 +5,13 @@ import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js'
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { BokehPass } from 'three/examples/jsm/postprocessing/BokehPass.js'
-import { store, setStatus, Tool, LightType } from '../state'
+import { store, setStatus, Tool, LightType, OutlinerItem } from '../state'
 import { conv, mats, setMip, countTris } from './materials'
 import { addModel, addImage, makeGLTFLoader } from './loaders'
 import { History } from './history'
 import { BoneEditor } from './boneEditor'
 import * as polyKit from './polyKit'
+import { bakeLight, clearBake, bakeCfg } from './bake'
 import { saveProject, loadProject, exportGLB } from './projectIO'
 import { loadPack, loadDefaultPack } from './matLib'
 
@@ -84,9 +85,9 @@ export class SceneEngine {
     this.renderer = new THREE.WebGLRenderer({ antialias: true })
     this.renderer.outputEncoding = THREE.sRGBEncoding
     this.renderer.shadowMap.enabled = true
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    this.renderer.shadowMap.type = THREE.PCFShadowMap
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.25))
     wrap.appendChild(this.renderer.domElement)
     this.cv = this.renderer.domElement
 
@@ -117,6 +118,7 @@ export class SceneEngine {
     this.initHelpers()
     this.initEnv()
     this.initEvents()
+    this.flyInit()
     loadDefaultPack().then(() => this.refreshMats()).catch(err => setStatus('Materials: ' + err.message))
     this.bindTransformControls()
     this.boneEditor = new BoneEditor(this)
@@ -140,8 +142,11 @@ export class SceneEngine {
         this.pivot.quaternion.identity()
         this.pivot.scale.set(1, 1, 1)
       }
-      if (this.sel && !this.sel.isLight) this.sbox.setFromObject(this.sel)
+      if (this.sel && !this.sel.isLight && this.sel.visible) this.sbox.setFromObject(this.sel)
+      this.sbox.visible = !!this.sel && !this.sel.isLight && this.sel.visible
       this.updBoxes()
+      this.updCoords()
+      this.flyStep()
       this.controls.update()
       if (this.camMode) { this.dofStep(); this.composer.render() } else this.renderer.render(this.scene, this.camera)
     }
@@ -242,6 +247,7 @@ export class SceneEngine {
     this.cv.addEventListener('pointermove', e => {
       if (e.pointerType === 'touch') return
       const hit = this.hit(e)
+      this.updCursorCoords(hit)
       const r: any = hit && hit.object
       const root = r && r.userData.root
       const cur: any = this.lastAim
@@ -257,6 +263,7 @@ export class SceneEngine {
       const cur: any = this.lastAim
       if (cur && cur.userData.poly) { cur.userData.polyAim = null; polyKit.updateHighlight(cur) }
       this.lastAim = null
+      store.coords.hasG = false
     })
     this.cv.addEventListener('pointerdown', e => { this.dn = [e.clientX, e.clientY]; this.gz = this.tc.axis != null }, true)
 
@@ -482,6 +489,7 @@ export class SceneEngine {
     else if (k === 'r') this.setTool('scale')
     else if (k === 'f') { if (!this.frameFace()) this.frame(this.sel) }
     else if (k === 'delete' || k === 'backspace') this.deleteSelection()
+    else if (k === 'h') this.hideSelection()
     else if (k === 'escape') this.select(null)
   }
 
@@ -562,7 +570,7 @@ export class SceneEngine {
   }
 
   private updBoxes() {
-    const others = this.multi.filter(o => o !== this.sel && !o.isLight)
+    const others = this.multi.filter(o => o !== this.sel && !o.isLight && o.visible)
     while (this.sboxes.length < others.length) {
       const b = new THREE.BoxHelper(new THREE.Object3D(), 0xffcc66)
       this.scene.add(b)
@@ -583,7 +591,7 @@ export class SceneEngine {
       store.trsVisible = store.trzVisible = !r.isLight
     }
     r ? this.att() : this.tc.detach()
-    if (r && this.tool === 'select') this.tc.visible = false
+    if (r && (this.tool === 'select' || r.userData.hidden)) this.tc.visible = false
     const L = !!r && r.isLight
     this.sbox.visible = !!r && !L
     store.selboxVisible = !!r && !L
@@ -597,12 +605,13 @@ export class SceneEngine {
     if (r && r.userData.poly) polyKit.updateHighlight(r)
     this.syncPoly()
     this.syncL()
-    if (!r || L) return
+    this.syncItemProps()
+    this.syncOutliner()
+    if (!r || L) { if (r) store.selName = r.userData.name || 'light'; return }
     const u = r.userData
     store.selName = u.name
     store.selCast = u.cast ?? !u.img
     store.selMip = u.mip ?? true
-    store.selMode = u.mode || 'pbr'
   }
 
   remove(r: any) {
@@ -613,6 +622,7 @@ export class SceneEngine {
         this.multi = this.multi.filter(o => o !== r)
         this.scene.remove(r)
         this.lgt.splice(j, 1)
+        this.syncOutliner()
       }
       return
     }
@@ -623,6 +633,162 @@ export class SceneEngine {
     this.scene.remove(r)
     this.objs.splice(i, 1)
     store.hint = !this.objs.length
+    this.syncOutliner()
+  }
+
+  // ---------- outliner ----------
+
+  /** Rebuild the outliner list in the store (every scene / selection change lands here). */
+  syncOutliner() {
+    const mk = (r: any, kind: OutlinerItem['kind'], typeLabel: string): OutlinerItem => ({
+      id: r.id,
+      name: r.userData.name || typeLabel,
+      kind, typeLabel,
+      hidden: !!r.userData.hidden,
+      selected: this.multi.includes(r),
+      primary: r === this.sel,
+    })
+    store.outliner = [
+      ...this.objs.map((r: any) => mk(r, r.userData.poly ? 'poly' : r.userData.img ? 'image' : 'model', r.userData.poly ? 'Block mesh' : r.userData.img ? 'Image' : 'Mesh')),
+      ...this.lgt.map((c: any) => mk(c, 'light', c.userData.ltype === 'directional' ? 'Sun' : c.userData.ltype === 'spot' ? 'Spot' : 'Point')),
+    ]
+  }
+
+  private byId(id: number) {
+    return this.objs.find(o => o.id === id) || this.lgt.find(c => c.id === id) || null
+  }
+
+  /** Outliner row click: select (shift = add to / remove from the multi-selection). */
+  selectById(id: number, additive: boolean) {
+    const r = this.byId(id)
+    if (!r) return
+    additive ? this.toggleSelect(r) : this.select(r)
+  }
+
+  /** Outliner double-click: frame the object. */
+  frameById(id: number) {
+    const r = this.byId(id)
+    if (r && !r.isLight) this.frame(r)
+  }
+
+  /** Eye icon: toggle one object's visibility without touching the selection. */
+  toggleHiddenById(id: number) {
+    const r = this.byId(id)
+    if (r) this.setHidden(r, !r.userData.hidden)
+  }
+
+  /** H key / View menu: toggle hidden on the whole selection. */
+  hideSelection() {
+    if (!this.multi.length) return
+    const hide = this.multi.some(o => !o.userData.hidden) // anything visible → hide all, else show all
+    this.multi.forEach(o => this.setHidden(o, hide))
+    setStatus(hide ? 'Hidden ' + this.multi.length + ' — H to show' : 'Shown')
+  }
+
+  /** View menu: unhide everything. */
+  showAll() {
+    let n = 0
+    ;[...this.objs, ...this.lgt].forEach(o => { if (o.userData.hidden) { this.setHidden(o, false); n++ } })
+    setStatus(n ? 'Shown all (' + n + ')' : 'Nothing is hidden')
+  }
+
+  setHidden(r: any, v: boolean) {
+    r.userData.hidden = v
+    if (r.isLight) {
+      // hiding a light only hides its gizmo — the light itself keeps illuminating
+      r.children.forEach((o: any) => { if (o !== r.target) o.visible = !v })
+    } else {
+      r.visible = !v // invisible subtrees are skipped by the renderer
+    }
+    if (r === this.sel && this.tool !== 'select' && !this.camMode) this.tc.visible = !v
+    this.syncOutliner()
+  }
+
+  // ---------- item properties ----------
+
+  /** First original PBR material of a subtree — where the slider values are read from. */
+  private firstMat(r: any): any {
+    let m: any = null
+    r.traverse((o: any) => {
+      if (!m && o.isMesh && o.userData.orig) m = Array.isArray(o.userData.orig) ? o.userData.orig[0] : o.userData.orig
+    })
+    return m
+  }
+
+  /** Fill the properties-panel state (material sliders) from the primary selection. */
+  syncItemProps() {
+    const r = this.sel
+    store.item.kind = !r ? null : r.isLight ? 'light' : r.userData.poly ? 'poly' : r.userData.img ? 'image' : 'model'
+    const blank = () => { store.item.rough = ''; store.item.metal = ''; store.item.emc = '#000000'; store.item.emiI = '1' }
+    if (!r || r.isLight) { blank(); return }
+    store.selMode = r.userData.mode || 'pbr' // shading selector (PBR / Lambert / Unlit)
+    if (r.userData.poly) { // block meshes own a single triplanar material — roughness only
+      store.item.rough = String(r.userData.rough ?? 0.8)
+      store.item.metal = ''
+      store.item.emc = '#000000'; store.item.emiI = '1'
+      return
+    }
+    const m = this.firstMat(r)
+    store.item.rough = m && m.roughness != null ? String(+(m.roughness).toFixed(2)) : '0.8'
+    store.item.metal = m && m.metalness != null ? String(+(m.metalness).toFixed(2)) : '0'
+    store.item.emc = m && m.emissive ? '#' + m.emissive.getHexString() : '#000000'
+    store.item.emiI = m && m.emissiveIntensity != null ? String(+(m.emissiveIntensity).toFixed(2)) : '1'
+  }
+
+  /** Roughness / metalness / emission — applied to every selected object's PBR materials. */
+  setMatProp(k: 'rough' | 'metal' | 'emc' | 'emi', v: number | string) {
+    const t = this.multi.filter((o: any) => !o.isLight)
+    if (!t.length) return
+    t.forEach((r: any) => {
+      if (r.userData.poly) { if (k === 'rough') r.userData.rough = v; return } // flows through applyShading below
+      r.userData.mode = 'pbr' // the sliders are PBR-only: touching one switches the object to PBR
+    })
+    this.applyAll() // (re)assign the pbr variants + refresh poly shading with the new roughness
+    t.forEach((r: any) => {
+      if (r.userData.poly) return
+      r.traverse((o: any) => {
+        if (o.isMesh && o.userData.orig)
+          mats(o.material).forEach((m: any) => {
+            if (k === 'rough') m.roughness = v
+            else if (k === 'metal') m.metalness = v
+            else if (k === 'emc' && m.emissive) m.emissive.set(v as string)
+            else if (k === 'emi' && m.emissive) {
+              m.emissiveIntensity = v as number
+              // dragging intensity on a black emission does nothing — seed it with white so the glow shows
+              if (+v > 0 && m.emissive.getHex() === 0) m.emissive.set(0xffffff)
+            }
+          })
+      })
+    })
+    this.syncItemProps()
+  }
+
+  // ---------- coords gizmo ----------
+
+  private static GROUND = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
+  private coS = ''
+
+  /** Cursor world point (object hit, else the y=0 ground plane) — driven from pointermove. */
+  private updCursorCoords(hit: any) {
+    const c = store.coords
+    let p: THREE.Vector3 | null = hit ? hit.point : null
+    if (!p) p = this.ray.ray.intersectPlane(SceneEngine.GROUND, new THREE.Vector3())
+    if (!p) { c.hasG = false; return }
+    const U = +store.tu, d = { 1: 2, 100: 1, 1000: 0 }[U] ?? 2
+    c.gx = (p.x * U).toFixed(d); c.gy = (p.y * U).toFixed(d); c.gz = (p.z * U).toFixed(d)
+    c.hasG = true
+  }
+
+  /** Selected object's world position, in the transform panel's units. */
+  private updCoords() {
+    const s = this.sel, c = store.coords
+    if (!s) { if (c.hasS) { c.hasS = false; this.coS = '' } return }
+    const U = +store.tu, d = { 1: 2, 100: 1, 1000: 0 }[U] ?? 2
+    const k = s.id + ':' + U + ':' + Math.round(s.position.x * 200) + ',' + Math.round(s.position.y * 200) + ',' + Math.round(s.position.z * 200)
+    if (k === this.coS) return
+    this.coS = k
+    c.hasS = true
+    c.sx = (s.position.x * U).toFixed(d); c.sy = (s.position.y * U).toFixed(d); c.sz = (s.position.z * U).toFixed(d)
   }
 
   // ---------- scene-wide apply ----------
@@ -651,7 +817,7 @@ export class SceneEngine {
     const g = store.global
     const sOn = g.shadow
     this.renderer.shadowMap.enabled = sOn
-    this.lgt.forEach(c => (c.castShadow = sOn))
+    this.lgt.forEach(c => (c.castShadow = sOn && c.userData.cast !== false))
     this.amb.intensity = +g.am
     this.renderer.toneMappingExposure = +g.ex
     this.renderer.setClearColor(g.bg)
@@ -675,6 +841,8 @@ export class SceneEngine {
       : type === 'spot' ? new THREE.SpotLight(0xffffff, 2, 0, Math.PI / 5, .3)
       : new THREE.DirectionalLight(0xffffff, 1.5)
     c.userData.ltype = type
+    c.userData.name = type === 'directional' ? 'Sun' : type === 'spot' ? 'Spot light' : 'Point light'
+    c.userData.cast = type !== 'point' // point-light shadows (6-pass cube) stay opt-in
     c.position.copy(pos)
     c.lookAt(0, 0, 0)
     const s = new THREE.Mesh(new THREE.SphereGeometry(.12, 12, 8), new THREE.MeshBasicMaterial({ color: 0xffdd55, toneMapped: false }))
@@ -686,7 +854,7 @@ export class SceneEngine {
       l.raycast = () => {}
       c.add(l)
     }
-    c.castShadow = store.global.shadow
+    c.castShadow = store.global.shadow && c.userData.cast
     const shd = c.shadow
     shd.bias = -.0005
     shd.normalBias = .02
@@ -708,6 +876,7 @@ export class SceneEngine {
     else if (k === 'intensity') c.intensity = +v
     else if (k === 'dist' && c.userData.ltype !== 'directional') c.distance = +v
     else if (k === 'angle' && c.userData.ltype === 'spot') c.angle = +v * Math.PI / 180
+    else if (k === 'cast') { c.userData.cast = !!v; c.castShadow = !!v && store.global.shadow }
     this.syncL()
   }
 
@@ -720,6 +889,7 @@ export class SceneEngine {
           intensity: String(c.intensity),
           dist: String(c.distance || 0),
           angle: String(Math.round((c.angle || 0) * 180 / Math.PI)),
+          cast: c.userData.cast !== false,
         }
       : null
   }
@@ -784,7 +954,7 @@ export class SceneEngine {
     const sv = {
       p: t.p.toArray(), q: t.q.toArray(), s: t.s.toArray(),
       ip: m.position.toArray(), is: m.scale.toArray(),
-      name: u.name, mode: u.mode || 'pbr', cast: u.cast, mip: u.mip, key: u.key,
+      name: u.name, mode: u.mode || 'pbr', cast: u.cast, mip: u.mip, key: u.key, hidden: u.hidden,
     }
     return u.img ? addImage(this as any, u.img, z, sv) : addModel(this as any, new File([u.buf], u.name + '.glb'), z, sv)
   }
@@ -799,6 +969,9 @@ export class SceneEngine {
     n.intensity = c.intensity
     if (t !== 'directional') n.distance = c.distance
     if (t === 'spot') { n.angle = c.angle; n.penumbra = c.penumbra }
+    n.userData.cast = c.userData.cast !== false
+    n.castShadow = n.userData.cast && store.global.shadow
+    if (c.userData.hidden) this.setHidden(n, true) // duplicates of hidden stay hidden (gizmo only — the light keeps lighting)
     this.select(n)
     this.commit()
   }
@@ -809,7 +982,10 @@ export class SceneEngine {
     const r = this.cv.getBoundingClientRect()
     this.ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1)
     this.ray.setFromCamera(this.ndc, this.camera)
-    return this.ray.intersectObjects(l || [...this.objs, ...this.lgt], true)[0] || null
+    // hidden objects / lights are not pickable — the outliner is the way back in
+    // (hidden lights stay visible=true so they keep lighting, hence the flag check)
+    const list = (l || [...this.objs, ...this.lgt]).filter((o: any) => o.visible && !o.userData.hidden)
+    return this.ray.intersectObjects(list, true)[0] || null
   }
 
   dropPoint(e: PointerEvent) {
@@ -1223,8 +1399,110 @@ export class SceneEngine {
     if (d > 0) { this.fTarget = d; setStatus('Focus ' + d.toFixed(2)) }
   }
 
+  async bakeLight() {
+    const lights = this.lgt.filter((c: any) => c.intensity > 0).map((c: any) => {
+      c.updateMatrixWorld(true)
+      const pos = c.getWorldPosition(new THREE.Vector3())
+      const tp = c.target ? c.target.getWorldPosition(new THREE.Vector3()) : pos.clone()
+      const t = c.userData.ltype
+      const ang = c.angle ?? 0.5, pen = c.penumbra ?? 0
+      return {
+        type: t, pos, color: c.color.clone(), shadow: true,
+        dir: t === 'directional' ? pos.clone().sub(tp).normalize() : tp.clone().sub(pos).normalize(),
+        k: c.intensity * bakeCfg.light,
+        dist: c.distance || 0, decay: c.decay ?? 2,
+        cosOuter: Math.cos(ang), cosInner: Math.cos(ang * (1 - pen)),
+      } as any
+    })
+    const occ = this.meshes().filter((o: any) => !o.userData.root.userData.poly && !o.userData.root.userData.img && o.visible && !o.userData.root.userData.hidden && (o.userData.root.userData.mode !== 'unlit' || o.userData.root.userData.baked) && o.userData.root.userData.cast !== false)
+    this.objs.forEach((r: any) => r.updateMatrixWorld(true))
+    await bakeLight(this.objs, lights, occ)
+    this.applyAll()
+    // props: converted (unlit) materials are per mesh, so vertex colors can be switched on safely
+    this.meshes().forEach((o: any) => {
+      if (!o.userData.baked || o.userData.root.userData.poly) return
+      const src = mats(o.userData.orig), dst = mats(o.material)
+      dst.forEach((m: any, i: number) => { m.vertexColors = true; m.needsUpdate = true; this.bakeMetal(m, src[i]) })
+    })
+    // everything is baked: real lights + shadow maps are dead weight
+    const g = store.global
+    if (!this.preBakeG) this.preBakeG = { lightsOn: g.lightsOn, shadow: g.shadow }
+    g.lightsOn = false; g.shadow = false
+    this.setLights(false); this.lights(); this.applyAll()
+    setStatus('Bake done — lights and shadows disabled for speed')
+  }
+  private preBakeG: any = null
+  /** Metals have no diffuse and rely on reflections, which a baked unlit material can't do: darken them by metalness (per pixel via metalnessMap) so they don't turn white. */
+  private bakeMetal(m: any, src: any) {
+    if (!src || !(src.metalness > 0)) return
+    const useMap = !!(src.metalnessMap && m.map)
+    m.onBeforeCompile = (sh: any) => {
+      sh.uniforms.uMetal = { value: src.metalness }
+      sh.uniforms.uMetalMap = { value: useMap ? src.metalnessMap : null }
+      sh.fragmentShader = 'uniform float uMetal;\nuniform sampler2D uMetalMap;\n' + sh.fragmentShader.replace('#include <map_fragment>',
+        '#include <map_fragment>\n float mtl = uMetal' + (useMap ? ' * texture2D(uMetalMap, vUv).b' : '') + ';\n diffuseColor.rgb *= 1.0 - 0.8 * mtl;')
+    }
+    m.customProgramCacheKey = () => 'bakeMetal' + (useMap ? 'M' : '')
+    m.userData.bakeMetal = true
+    m.needsUpdate = true
+  }
+  clearBake() {
+    clearBake(this.objs)
+    this.meshes().forEach((o: any) => { const u = o.userData.c && o.userData.c.unlit; if (u) mats(u).forEach((m: any) => { m.vertexColors = false; if (m.userData.bakeMetal) { m.onBeforeCompile = () => {}; m.customProgramCacheKey = () => 'plain'; m.userData.bakeMetal = false } m.needsUpdate = true }) })
+    if (this.preBakeG) {
+      const g = store.global
+      g.lightsOn = this.preBakeG.lightsOn; g.shadow = this.preBakeG.shadow; this.preBakeG = null
+      this.setLights(g.lightsOn); this.lights()
+    }
+    this.applyAll()
+  }
+
+  // ---- camera mode fly controls: WASD move, right mouse look ----
+  private keys = new Set<string>()
+  private lastT = performance.now()
+  private flyInit() {
+    const typing = (e: Event) => { const t = e.target as HTMLElement; return !!(t && t.matches && t.matches('input,textarea,select')) }
+    addEventListener('keydown', e => { if (!this.camMode || typing(e) || e.ctrlKey || e.metaKey || e.altKey) return; if (/^(Key[WASDQE])$/.test(e.code)) { this.keys.add(e.code); e.preventDefault(); e.stopImmediatePropagation() } }, true)
+    addEventListener('keyup', e => this.keys.delete(e.code))
+    addEventListener('blur', () => this.keys.clear())
+    this.cv.addEventListener('contextmenu', e => e.preventDefault())
+    let look = false
+    this.cv.addEventListener('pointerdown', e => { if (this.camMode && e.button === 2) { look = true; try { this.cv.setPointerCapture(e.pointerId) } catch (_) {} } })
+    this.cv.addEventListener('pointermove', e => {
+      if (!look || !this.camMode) return
+      const off = this.controls.target.clone().sub(this.camera.position)
+      const len = off.length() || 1
+      const sp = new THREE.Spherical().setFromVector3(off)
+      sp.theta -= e.movementX * 0.003
+      sp.phi = Math.min(Math.PI - 0.05, Math.max(0.05, sp.phi + e.movementY * 0.003))
+      sp.radius = len
+      this.controls.target.copy(this.camera.position).add(off.setFromSpherical(sp))
+    })
+    const up = (e: PointerEvent) => { if (e.button === 2) look = false }
+    addEventListener('pointerup', up)
+    this.cv.addEventListener('pointercancel', () => { look = false })
+  }
+  private flyStep() {
+    const now = performance.now(), dt = Math.min(0.1, (now - this.lastT) / 1000)
+    this.lastT = now
+    if (!this.camMode || !this.keys.size) return
+    const f = this.camera.getWorldDirection(new THREE.Vector3())
+    const r = new THREE.Vector3().crossVectors(f, this.camera.up).normalize()
+    const mv = new THREE.Vector3()
+    if (this.keys.has('KeyW')) mv.add(f)
+    if (this.keys.has('KeyS')) mv.sub(f)
+    if (this.keys.has('KeyD')) mv.add(r)
+    if (this.keys.has('KeyA')) mv.sub(r)
+    if (this.keys.has('KeyE')) mv.y += 1
+    if (this.keys.has('KeyQ')) mv.y -= 1
+    if (!mv.lengthSq()) return
+    mv.normalize().multiplyScalar(3 * dt)
+    this.camera.position.add(mv)
+    this.controls.target.add(mv)
+  }
+
   toggleCam() {
-    const showHelpers = (v: boolean) => this.lgt.forEach(c => c.children.forEach((o: any) => { if (o !== c.target) o.visible = v }))
+    const showHelpers = (v: boolean) => this.lgt.forEach(c => c.children.forEach((o: any) => { if (o !== c.target) o.visible = v && !c.userData.hidden }))
     if (!this.camMode) {
       this.viewCam = { p: this.camera.position.clone(), t: this.controls.target.clone(), n: this.camera.near, f: this.camera.far, fov: this.camera.fov }
       this.select(null)
@@ -1311,7 +1589,7 @@ export class SceneEngine {
         setStatus('Clipboard blocked, downloaded PNG instead')
       }
     }, 'image/png')
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.25))
     this.composer.setPixelRatio(this.renderer.getPixelRatio())
     this.resize()
   }

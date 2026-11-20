@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getEngine } from '../three/engine'
 import { store } from '../state'
+import { bakeCfg } from '../three/bake'
 
 const eng = () => getEngine()
 const g = store.global
@@ -39,5 +40,18 @@ function onLightSettings() { eng().lights() }
       <label><input type="checkbox" id="bgenv" v-model="g.bgenv" @input="onLightSettings" />Env as background</label>
     </div>
     <label>Background <input type="color" id="bg" v-model="g.bg" @input="onLightSettings" /></label>
+    <hr />
+    <label>Bake ambient <span>{{ bakeCfg.amb }}</span></label>
+    <input type="range" min="0" max="1" step="0.01" v-model.number="bakeCfg.amb" />
+    <label>Bake AO (corner darkening) <span>{{ bakeCfg.ao }}</span></label>
+    <input type="range" min="0" max="1" step="0.05" v-model.number="bakeCfg.ao" />
+    <label>Bake light strength <span>{{ bakeCfg.light }}</span></label>
+    <input type="range" min="0.2" max="3" step="0.05" v-model.number="bakeCfg.light" />
+    <label>Bake detail (k verts) <span>{{ bakeCfg.detail }}</span></label>
+    <input type="range" min="50" max="500" step="10" v-model.number="bakeCfg.detail" />
+    <div class="row">
+      <button @click="eng().bakeLight()">Bake light</button>
+      <button @click="eng().clearBake()">Clear</button>
+    </div>
   </div>
 </template>

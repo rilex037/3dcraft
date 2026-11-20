@@ -4,24 +4,26 @@ import { store } from '../state'
 import ThumbPicker from './ThumbPicker.vue'
 
 /**
- * Block mesh panel — shown when the selected object is a block mesh.
- * Material brush (materials + masks from materials.3dmat), UV tile, tessellation density,
- * displacement strength.
+ * Block-mesh toolkit (LEFT side) — the editing tools of the selected block
+ * mesh: face selection, collapse / add-cube operations and material painting.
+ * The object-wide properties (tessellation, UV tile, displacement, roughness)
+ * stay with the item in the properties panel on the right; this panel is the
+ * toolkit only, mirroring the original app's left-hand poly panel.
  */
 const eng = () => getEngine()
 const p = store.poly
 
 const onOp = (op: 'flattenAll' | 'push' | 'scaleUp' | 'scaleDown' | 'collapseCenter' | 'collapseUp' | 'collapseDown' | 'collapseLeft' | 'collapseRight') => eng().polyOp(op)
-const onTess = () => eng().polySet('tess', p.tess)
-const onTile = () => eng().polySet('uvTile', +p.uvTile)
-const onDisp = () => eng().polySet('dispScale', +p.dispScale)
-const onRough = () => eng().polySet('rough', +p.rough)
-
 </script>
 
 <template>
-  <div id="polypanel" v-show="store.polyVisible">
-    <b>Block mesh</b>
+  <div id="blk" class="box" v-show="store.polyVisible">
+    <div class="blk-head">
+      <b>Block toolkit</b>
+      <span class="blk-chip">Block mesh</span>
+    </div>
+
+    <div class="sec">Faces</div>
     <div class="row" style="color:var(--mut)">
       {{ p.faceCount === 0 ? 'R-click a face to select it' : p.faceCount === 1 ? '1 face selected' : p.faceCount + ' faces selected' }}
     </div>
@@ -46,14 +48,9 @@ const onRough = () => eng().polySet('rough', +p.rough)
       <span></span>
     </div>
     <button @click="onOp('push')">Add cube</button>
-    <label>Tessellation <span>{{ p.tess }}</span></label>
-    <input type="range" id="tess" min="1" max="8" step="1" v-model.number="p.tess" @change="onTess" />
-    <label>UV tile <span>{{ p.uvTile }}</span></label>
-    <input type="range" id="uvtile" min="0.2" max="2" step="0.1" v-model="p.uvTile" @change="onTile" />
-    <label>Displacement <span>{{ p.dispScale }}</span></label>
-    <input type="range" id="disps" min="0" max="0.2" step="0.01" v-model="p.dispScale" @change="onDisp" />
-    <label>Roughness <span>{{ p.rough }}</span></label>
-    <input type="range" id="rough" min="0" max="1" step="0.05" v-model="p.rough" @change="onRough" />
+
+    <hr />
+    <div class="sec">Paint</div>
     <label>Material <span>{{ p.mat || '—' }}</span></label>
     <ThumbPicker v-model="p.mat" :items="store.mats" :thumbs="store.matThumbs" empty="no materials loaded" />
     <label title="With a mask the material is painted as an overlay: it shows where the mask is white, the face's existing material shows through where it is black">
@@ -70,6 +67,12 @@ const onRough = () => eng().polySet('rough', +p.rough)
     <label>Brush size <span>{{ p.brush }} px</span></label>
     <input type="range" min="10" max="500" step="5" v-model.number="p.brush" />
     <button @click="eng().clearPaint()">Clear brush paint</button>
-    <hr />
   </div>
 </template>
+
+<style scoped>
+.blk-head{display:flex;align-items:center;gap:8px;margin-bottom:2px}
+.blk-head b{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.blk-chip{flex:0 0 auto;color:var(--mut);font-size:10px;border:1px solid var(--line);border-radius:8px;padding:0 7px}
+.sec{color:var(--mut);font-size:10px;text-transform:uppercase;letter-spacing:.08em;margin:2px 0 4px}
+</style>

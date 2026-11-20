@@ -36,7 +36,7 @@ const onUnit = () => getEngine().refreshT(true)
 </script>
 
 <template>
-  <div id="tbox" class="box" v-show="store.tboxVisible">
+  <div id="tbox" v-show="store.tboxVisible">
     <div class="th">
       <b>Transform</b>
       <span style="display:flex;gap:10px;align-items:center">

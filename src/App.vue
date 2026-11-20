@@ -5,13 +5,13 @@ import HintOverlay from './components/HintOverlay.vue'
 import SFrame from './components/SFrame.vue'
 import ShotButton from './components/ShotButton.vue'
 import StatusBar from './components/StatusBar.vue'
-import TransformBox from './components/TransformBox.vue'
-import SelectionBox from './components/SelectionBox.vue'
 import GlobalPanel from './components/GlobalPanel.vue'
-import LightPanel from './components/LightPanel.vue'
 import CameraPanel from './components/CameraPanel.vue'
-import PolyPanel from './components/PolyPanel.vue'
 import BrushCursor from './components/BrushCursor.vue'
+import OutlinerPanel from './components/OutlinerPanel.vue'
+import PropsPanel from './components/PropsPanel.vue'
+import BlockPanel from './components/BlockPanel.vue'
+import CoordsGizmo from './components/CoordsGizmo.vue'
 import { initEngine } from './three/engine'
 import { store } from './state'
 
@@ -42,20 +42,30 @@ function initEngineOnDemand() {
   <SFrame />
   <ShotButton />
 
+  <!-- left: collapsible global settings (upper-left button) + block toolkit -->
+  <div id="left" v-show="store.panelVisible">
+    <button id="gtoggle" :class="{ open: store.globalOpen }" @click="store.globalOpen = !store.globalOpen">
+      <span class="gt-ico">⚙</span> Global settings <span class="gt-chev">{{ store.globalOpen ? '▾' : '▸' }}</span>
+    </button>
+    <div id="panel" class="box" v-show="store.globalOpen">
+      <GlobalPanel />
+    </div>
+    <BlockPanel />
+  </div>
+
+  <!-- right: outliner (everything in the scene) + selected item properties -->
+  <div id="right" v-show="store.panelVisible">
+    <OutlinerPanel />
+    <PropsPanel />
+  </div>
+
   <div id="dock" v-show="store.dockVisible">
     <StatusBar />
-    <TransformBox />
   </div>
 
   <input ref="file" type="file" accept=".glb,.hdr,.zip,.3dmat,image/*" multiple hidden @change="onPickFiles" />
 
   <BrushCursor />
   <CameraPanel />
-  <LightPanel />
-
-  <div id="panel" class="box" v-show="store.panelVisible">
-    <PolyPanel />
-    <SelectionBox />
-    <GlobalPanel />
-  </div>
+  <CoordsGizmo />
 </template>

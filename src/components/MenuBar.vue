@@ -78,6 +78,11 @@ const frameSel = () => eng().frame(eng().sel)
       <button class="mt" @click.stop="toggle('view')">View</button>
       <div class="dd box" @click="close">
         <button @click="frameSel">Frame selected<i>F</i></button>
+        <button @click="eng().hideSelection()">Hide / show selected<i>H</i></button>
+        <button @click="eng().showAll()">Show all</button>
+        <hr />
+        <button @click="eng().bakeLight()">Bake light</button>
+        <button @click="eng().clearBake()">Clear bake</button>
         <hr />
         <button :class="{ on: store.camMode }" @click="eng().toggleCam()">Camera mode</button>
       </div>

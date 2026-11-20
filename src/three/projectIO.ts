@@ -31,6 +31,7 @@ export interface IOCtx {
   setTool(t: string): void
   remove(r: any): void
   addLight(type: string, pos: THREE.Vector3, quiet?: boolean): void
+  setHidden(r: any, v: boolean): void
   setEnv(file: File): void
   toggleCam(): void
   setLights(v: boolean): void
@@ -84,6 +85,7 @@ export async function saveProject(e: IOCtx) {
         file: fn, poly: true, name: u.name,
         p: r.position.toArray(), q: r.quaternion.toArray(), s: r.scale.toArray(),
         ip: [0, 0, 0], is: [1, 1, 1], mode: u.mode || 'pbr', cast: u.cast ?? true, mip: true,
+        hidden: !!u.hidden,
       }
       P.models.push(entry)
       return
@@ -95,16 +97,19 @@ export async function saveProject(e: IOCtx) {
       p: r.position.toArray(), q: r.quaternion.toArray(), s: r.scale.toArray(),
       ip: m.position.toArray(), is: m.scale.toArray(),
       mode: u.mode || 'pbr', cast: u.cast, mip: u.mip,
+      hidden: !!u.hidden,
+      mat: matOf(r), // PBR slider state (rough/metal/emission) lives on the orig materials
       pose: capturePose(r),
     })
   })
   e.lgt.forEach(c => P.lights.push({
     t: c.userData.ltype, p: c.position.toArray(), q: c.quaternion.toArray(),
     c: c.color.getHex(), i: c.userData.off ? c.userData.I : c.intensity, d: c.distance || 0, a: c.angle || 0,
+    pn: c.penumbra || 0, cs: c.userData.cast !== false, h: !!c.userData.hidden,
   }))
   if (e.envSrc) { z.file('env/' + e.envSrc.name, e.envSrc); P.env = 'env/' + e.envSrc.name }
   const g = store.global
-  P.g = { mode: e.mode, wire: g.wire, grid: g.grid, shadow: g.shadow, am: g.am, en: g.en, ex: g.ex, bg: g.bg, bgenv: g.bgenv, tool: e.tool }
+  P.g = { mode: e.mode, wire: g.wire, grid: g.grid, shadow: g.shadow, am: g.am, en: g.en, ex: g.ex, bg: g.bg, bgenv: g.bgenv, tool: e.tool, snap: g.snap, tu: store.tu }
   P.cam = { p: (e.camMode ? e.viewCam.p : e.camera.position).toArray(), t: (e.camMode ? e.viewCam.t : e.controls.target).toArray() }
   const shc = e.camMode ? { p: e.camera.position, t: e.controls.target, f: e.fTarget, lens: +store.lens, blur: +store.blur } : e.shot
   P.shot = shc && { p: shc.p.toArray(), t: shc.t.toArray(), f: shc.f, lens: shc.lens, blur: shc.blur }
@@ -126,6 +131,7 @@ export async function loadProject(e: IOCtx, file: File) {
     if (m.poly) { await addPolyIO(e, m, z); continue }
     const u8 = await z.file(m.file).async('uint8array')
     await (m.img ? addImageIO : addModelIO)(e, m, u8)
+    if (m.mat) applyMat(e.objs[e.objs.length - 1], m.mat) // restore PBR slider state
   }
   P.lights.forEach((l: any) => {
     e.addLight(l.t, new THREE.Vector3(), true)
@@ -135,7 +141,9 @@ export async function loadProject(e: IOCtx, file: File) {
     c.color.setHex(l.c)
     c.intensity = l.i
     c.distance = l.d
-    if (l.t === 'spot') c.angle = l.a
+    if (l.t === 'spot') { c.angle = l.a; if (l.pn) c.penumbra = l.pn }
+    c.userData.cast = l.cs ?? (l.t !== 'point') // e.lights() below derives castShadow from it
+    if (l.h) e.setHidden(c, true) // gizmo-only: the light itself keeps illuminating
   })
   const g = P.g
   e.mode = g.mode
@@ -144,6 +152,8 @@ export async function loadProject(e: IOCtx, file: File) {
   store.global.grid = g.grid
   e.grid.visible = g.grid
   if (g.shadow != null) store.global.shadow = g.shadow
+  if (g.snap != null) store.global.snap = g.snap
+  if (g.tu) store.tu = g.tu
   store.global.am = g.am; store.global.en = g.en; store.global.ex = g.ex; store.global.bg = g.bg
   store.global.bgenv = g.bgenv
   if (P.env) {
@@ -162,6 +172,32 @@ export async function loadProject(e: IOCtx, file: File) {
 }
 
 // restore helpers — feed the saved state back through the normal importers
+
+/** Snapshot of the PBR slider state of one object (read from its first orig material). */
+function matOf(r: any) {
+  let f: any = null
+  r.traverse((o: any) => { if (!f && o.isMesh && o.userData.orig) f = Array.isArray(o.userData.orig) ? o.userData.orig[0] : o.userData.orig })
+  if (!f) return undefined
+  return {
+    r: +(f.roughness ?? 0.8).toFixed(3), m: +(f.metalness ?? 0).toFixed(3),
+    ec: f.emissive ? '#' + f.emissive.getHexString() : '#000000', ei: +(f.emissiveIntensity ?? 1).toFixed(3),
+  }
+}
+
+/** Reapply saved PBR slider values to every orig material of a restored object. */
+function applyMat(r: any, d: any) {
+  if (!r) return
+  r.traverse((o: any) => {
+    if (!o.isMesh || !o.userData.orig) return
+    ;(Array.isArray(o.userData.orig) ? o.userData.orig : [o.userData.orig]).forEach((mt: any) => {
+      if (d.r != null) mt.roughness = d.r
+      if (d.m != null) mt.metalness = d.m
+      if (d.ec != null && mt.emissive) mt.emissive.set(d.ec)
+      if (d.ei != null && mt.emissive) mt.emissiveIntensity = d.ei
+    })
+  })
+}
+
 async function addPolyIO(e: any, m: any, z: any) {
   const d = JSON.parse(await z.file(m.file).async('string'))
   const root = polyKit.makeCube(new THREE.Vector3())
@@ -170,6 +206,7 @@ async function addPolyIO(e: any, m: any, z: any) {
   root.userData.mode = m.mode || 'pbr'
   root.position.fromArray(m.p); root.quaternion.fromArray(m.q); root.scale.fromArray(m.s)
   polyKit.deserializePoly(root, d)
+  if (m.hidden) { root.userData.hidden = true; root.visible = false }
   e.scene.add(root); e.objs.push(root)
   e.applyAll()
   store.hint = false
@@ -178,11 +215,13 @@ async function addPolyIO(e: any, m: any, z: any) {
 function addModelIO(e: any, m: any, u8: Uint8Array) {
   return addModel(e, new File([u8 as any], m.name + '.glb'), new THREE.Vector3(), {
     p: m.p, q: m.q, s: m.s, ip: m.ip, is: m.is, name: m.name, mode: m.mode, cast: m.cast, mip: m.mip, key: m.file,
+    hidden: m.hidden,
   })
 }
 function addImageIO(e: any, m: any, u8: Uint8Array) {
   return addImage(e, new File([u8 as any], m.file.split('/').pop().replace(/^\d+_/, ''), { type: m.it || 'image/png' }), new THREE.Vector3(), {
     p: m.p, q: m.q, s: m.s, ip: m.ip, is: m.is, name: m.name, mode: m.mode, cast: m.cast, mip: m.mip, key: m.file,
+    hidden: m.hidden,
   })
 }
 
@@ -206,6 +245,9 @@ export async function exportGLB(e: any) {
   const nodes: any[] = []
   try {
     for (const r of targets) {
+      // GLTFExporter skips invisible nodes: a hidden object explicitly selected
+      // for export is shown to the exporter and re-hidden afterwards
+      if (!r.visible) { r.visible = true; restore.push(() => { r.visible = false }) }
       if (r.userData.poly) {
         const { geo, albedo, rough } = polyKit.bakePoly(r)
         const tex = (c: HTMLCanvasElement) => {

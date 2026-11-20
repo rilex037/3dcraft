@@ -3,7 +3,6 @@
 Modularized rewrite of `GLB_Scene_Blockout_patched.html` (three.js r128) as a
 Vue 3 app: `<script setup lang="ts">` composition API, a reactive store as the
 bridge between the imperative three.js engine and the UI components.
-Functionality is unchanged.
 
 ## Run
 
@@ -22,20 +21,25 @@ src/
 ├── main.ts                 Vue app bootstrap
 ├── App.vue                 layout + engine init + file picker
 ├── state.ts                reactive store (UI state written by the engine)
-├── styles/style.css        original stylesheet, unchanged
+├── styles/style.css        stylesheet
 ├── components/             one component per UI block
 │   ├── MenuBar.vue         File/Edit/Create/View menus + status line
 │   ├── HintOverlay.vue     drop-hint splash
 │   ├── StatusBar.vue       triangle stats (dock)
-│   ├── TransformBox.vue    position/rotation/scale/size fields, units
-│   ├── SelectionBox.vue    shading mode, shadows, mipmaps, bone posing toggle
-│   ├── GlobalPanel.vue     wireframe/grid/lights/shadows/ambient/env/exposure/bg
-│   ├── LightPanel.vue      color/intensity/range/cone per selected light
+│   ├── GlobalPanel.vue     LEFT: scene-wide settings (wire/grid/lights/snap/ambient/env/exposure/bg)
+│   ├── OutlinerPanel.vue   RIGHT top: every object & light, filter, hide, H/Del keys
+│   ├── PropsPanel.vue      RIGHT bottom: properties of the SELECTED item (transform,
+│   │                       material sliders, light, block-mesh object/faces/paint sections)
+│   ├── TransformBox.vue    position/rotation/scale/size fields, units (inside PropsPanel)
+│   ├── CoordsGizmo.vue     visual-only axes widget + cursor/selection coordinate readout
 │   ├── CameraPanel.vue     lens mm / DOF blur (camera mode)
 │   ├── SFrame.vue          dashed 16:9 screenshot frame
-│   └── ShotButton.vue      1920×1080 grab
+│   ├── ShotButton.vue      1920×1080 grab
+│   ├── ThumbPicker.vue     thumbnail grids for the block-mesh paint materials/masks
+│   └── BrushCursor.vue     paint-brush outline overlay
 └── three/                  imperative three.js layer (no Vue inside)
-    ├── SceneEngine.ts      renderer, scene, gizmos, picking, lights, camera mode, loop
+    ├── SceneEngine.ts      renderer, scene, gizmos, picking, lights, camera mode, loop,
+    │                       outliner sync, hidden state, material sliders, coords tracking
     ├── loaders.ts          GLB (meshopt) + image-plane importers
     ├── materials.ts        PBR→Lambert/Unlit conversion, mipmap toggling, tri counts
     ├── history.ts          undo/redo stack (100 steps)
@@ -49,6 +53,81 @@ through `state.ts` (`store`) and method calls (`getEngine()`). Transform fields
 update the DOM inputs imperatively in `TransformBox.vue` (skipping the focused
 one) to preserve the original never-clobber-while-typing behaviour.
 
+## 1.0.7 changes — hidden lights keep lighting, emission, shading selector back, block toolkit left, collapsible global settings
+
+- **Hiding a light no longer disables it.** The eye icon / **H** now hides only
+  the light's gizmo (the sphere + cone in the viewport) — the light itself keeps
+  illuminating and casting shadows, matching what "hide" means for a view
+  overlay. Hidden lights are not pickable in the viewport (bring them back via
+  the outliner or View ▸ Show all), stay hidden in duplicates, and the state
+  survives project save/load and undo/redo.
+- **Emission for PBR meshes.** Models and image planes get an **Emission**
+  color picker and an **Emission intensity** slider (0–5) in their Material
+  section. Dragging intensity above zero on a black emission seeds it with
+  white so the glow is visible immediately. Emission is saved in project .zips.
+- **PBR slider values are now saved in project .zips.** Roughness, metalness
+  and emission of every model / image are serialized with the project and
+  restored on load (block-mesh roughness already was).
+- **Per-light Cast shadows.** Lights get a **Cast shadows** checkbox in their
+  properties — sun and spot lights default on, point lights opt-in (their
+  shadows render six cube faces). The global Shadows toggle still gates
+  everything; the flag is per light, is copied on duplicate and is saved in
+  project .zips.
+- **Project save/load audit.** Every property the UI exposes now round-trips
+  through project .zips: lights (type, transform, color, intensity, range,
+  cone angle, penumbra, cast shadows, hidden), models / images (transform,
+  shading mode, roughness / metalness / emission, cast shadows, mipmaps,
+  hidden, bone pose), block meshes (topology, tessellation / UV tile /
+  displacement / roughness, paint, hidden) and globals (shading, wireframe,
+  grid, shadows, ambient / environment / exposure, background, snap, units,
+  active tool, camera + shot).
+- **Shading selector is back.** The original PBR (original) / Lambert
+  (old-school) / Unlit dropdown — lost in the 1.0.6 restructure — returns in
+  the item properties, for models and images and now for block meshes too (the
+  engine always supported it there). The roughness / metalness / emission
+  sliders only show in PBR mode, where they exist. The mode is per object,
+  applies to the whole multi-selection and is saved in project .zips (as
+  before).
+- **Block toolkit back on the left.** The block mesh **Faces** (edit face,
+  collapse pad, add cube) and **Paint** (materials, masks, brush) sections live
+  in a left-side panel again, shown while a block mesh is selected. The
+  object-wide properties (shading, tessellation, UV tile, displacement,
+  roughness, cast shadows) stay in the item properties on the right.
+- **Global settings are collapsed by default.** A small **⚙ Global settings**
+  button in the upper left expands/collapses the scene-wide settings drawer;
+  the viewport starts unobstructed.
+
+## 1.0.6 changes — outliner, properties split, material sliders, coords gizmo
+
+- **Outliner (right column, top).** One row per scene item — imported models,
+  image planes, block meshes, lights — with a type icon and chip. Text filter
+  plus All / Meshes / Block / Lights chips. Click selects (the row highlights,
+  the primary selection gets an accent edge), Shift+click adds to the
+  multi-selection, double-click frames the object. The eye icon hides/shows a
+  single item; **H** toggles hidden on the whole selection; **Del** deletes it.
+  Hidden rows are dimmed, hidden objects are not pickable in the viewport and
+  hidden lights only lose their gizmo — they keep illuminating (View ▸ Show all
+  brings everything back; behaviour refined in 1.0.7).
+  Hidden state is saved in project .zips and survives undo/redo.
+- **Item properties are now separate from global settings.** The left panel is
+  scene-wide settings only (Global). The right column below the outliner is the
+  properties of the selected item: Transform, then per kind —
+  - models / images: **material sliders** (roughness, metalness — live, no
+    texture pickers), cast shadows, mipmaps, bone posing. Touching a slider
+    switches the object to PBR shading.
+  - lights: color, intensity, range, cone angle, delete (absorbs the old
+    floating LightPanel).
+  - block meshes: **Object** section (tessellation, UV tile, displacement,
+    roughness — the block mesh's global properties, kept apart from the editing
+    tools), **Faces** section (edit face, reset distortion, collapse pad, add
+    cube) and **Paint** section (materials, masks, brush).
+- **Coords gizmo (bottom-left).** A visual-only axes widget that mirrors the
+  camera orientation (X red / Y green / Z blue, axes facing away fade out) plus
+  a live world-coordinate readout of the point under the cursor (object hit,
+  else the y=0 ground plane) and of the selected object's position, in the
+  transform panel's units (m/cm/mm). It is a DOM overlay, so screenshots stay
+  clean, and it hides in camera mode.
+
 ## Features (unchanged from the original)
 
 - Import via drag & drop or picker: `.glb` (incl. meshopt-compressed), images as
@@ -60,7 +139,7 @@ one) to preserve the original never-clobber-while-typing behaviour.
 - Q/W/E/R select/translate/rotate/scale gizmos (world-aligned pivot), Shift+drag clone,
   X-held snapping (move 5 / rotate 5° / scale 0.5)
 - Transform panel: m/cm/mm units, lock-ratio, real-size editing
-- PBR / Lambert / Unlit shading, per-object cast-shadow + mipmap toggles
+- Per-object material sliders (roughness / metalness on the PBR materials), per-object cast-shadow + mipmap toggles
 - (No animation playback — animation code was removed by request; posing only)
 - Sun / point / spot lights with color, intensity, range, cone angle; lights on/off
 - Undo/redo (Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y), duplicate, delete, clear, auto-frame (F)
@@ -199,7 +278,7 @@ and the export writes smooth normals, as before.
 
 - **Objects:** Shift+click adds / removes an object (or light); Ctrl+A selects all.
   Move / rotate / scale act on the group around its centre; delete, duplicate and
-  the shading / shadow / mipmap toggles apply to every selected object.
+  the material / shadow / mipmap toggles apply to every selected object.
 - **Block mesh faces:** RMB picks a face, Shift+RMB adds / removes, and dragging
   with RMB held sweeps over faces. Collapse, Add cube, Edit selected face
   (move / rotate / scale as a group) and **Apply material to selected faces**

@@ -17,6 +17,7 @@ export interface EngineLike {
   select(r: any): void
   pruneMulti?(): void
   syncPoly?(): void
+  syncOutliner?(): void
   selRevealHint(): void
   syncL(): void
   dirty: boolean
@@ -107,6 +108,7 @@ export class History {
     if (e.sel && !e.objs.includes(e.sel) && !e.lgt.includes(e.sel)) e.select(null)
     else e.syncL()
     e.syncPoly && e.syncPoly()
+    e.syncOutliner && e.syncOutliner()
     e.selRevealHint()
   }
 

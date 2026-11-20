@@ -408,6 +408,11 @@ export function rebuild(root: any) {
   g.setAttribute('aPUV', new THREE.BufferAttribute(puv, 2))
   g.setAttribute('aDMat', new THREE.BufferAttribute(dm, 1))
   g.setIndex(w.idx)
+  if (root.userData.baked) { // geometry changed -> bake is stale
+    const mt: any = mesh.material; mt.vertexColors = false; mt.needsUpdate = true
+    root.userData.mode = root.userData.preBakeMode || 'pbr'; root.userData.baked = false
+  }
+  if (root.userData.preBakeGeo) { root.userData.preBakeGeo.dispose(); root.userData.preBakeGeo = null }
   mesh.geometry.dispose()
   mesh.geometry = g
   mesh.userData.triFace = w.triFace
@@ -496,7 +501,7 @@ function atlasLayout(n: number) {
 }
 
 function makeAtlasTex(data: Uint8Array, w: number, h: number, smooth: boolean): THREE.DataTexture {
-  const t = new THREE.DataTexture(data, w, h, THREE.RedFormat, THREE.UnsignedByteType)
+  const t = new THREE.DataTexture(data as any, w, h, THREE.RedFormat, THREE.UnsignedByteType)
   t.magFilter = smooth ? THREE.LinearFilter : THREE.NearestFilter
   t.minFilter = smooth ? THREE.LinearMipmapLinearFilter : THREE.NearestFilter
   t.generateMipmaps = smooth
@@ -1052,6 +1057,7 @@ export function clonePoly(src: any): any {
   const su = src.userData, cu = c.userData
   deserializePoly(c, serializePoly(src))
   cu.name = su.name; cu.cast = su.cast; cu.mode = su.mode
+  cu.hidden = su.hidden; c.visible = !su.hidden // duplicates of hidden stay hidden
   return c
 }
 

@@ -44,7 +44,8 @@ export function addModel(ctx: LoaderCtx, file: File, pos: THREE.Vector3, sv?: an
         root.position.fromArray(sv.p)
         root.quaternion.fromArray(sv.q)
         root.scale.fromArray(sv.s)
-        Object.assign(root.userData, { name: sv.name, mode: sv.mode, cast: sv.cast, mip: sv.mip })
+        Object.assign(root.userData, { name: sv.name, mode: sv.mode, cast: sv.cast, mip: sv.mip, hidden: sv.hidden })
+        if (sv.hidden) root.visible = false // duplicates / project loads of hidden objects stay hidden
       }
       if (root.userData.mip === false) setMip(root, false)
       ctx.scene.add(root)
@@ -89,7 +90,8 @@ export function addImage(ctx: LoaderCtx, file: File, pos: THREE.Vector3, sv?: an
         root.position.fromArray(sv.p)
         root.quaternion.fromArray(sv.q)
         root.scale.fromArray(sv.s)
-        Object.assign(root.userData, { name: sv.name, mode: sv.mode, cast: sv.cast, mip: sv.mip })
+        Object.assign(root.userData, { name: sv.name, mode: sv.mode, cast: sv.cast, mip: sv.mip, hidden: sv.hidden })
+        if (sv.hidden) root.visible = false
         if (sv.mip === false) setMip(root, false)
       }
       ctx.scene.add(root)

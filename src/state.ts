@@ -21,6 +21,38 @@ export interface LightPanelState {
   intensity: string
   dist: string
   angle: string
+  /** per-light shadow casting (global Shadows toggle still gates everything) */
+  cast: boolean
+}
+
+/** One row of the outliner (a scene root object or a light). */
+export interface OutlinerItem {
+  /** three.js object id — used to find the live object on click */
+  id: number
+  name: string
+  kind: 'model' | 'image' | 'poly' | 'light'
+  /** human type label shown as the row chip ('Block mesh', 'Sun', …) */
+  typeLabel: string
+  hidden: boolean
+  selected: boolean
+  /** the primary (last picked) selection */
+  primary: boolean
+}
+
+export interface ItemPropsState {
+  /** what kind of thing is selected — drives the properties panel sections */
+  kind: 'model' | 'image' | 'poly' | 'light' | null
+  rough: string
+  metal: string
+  /** emission color (hex string) and intensity — PBR meshes only */
+  emc: string
+  emiI: string
+}
+
+/** World-coordinate readout under the cursor / of the selection (coords gizmo). */
+export interface CoordsState {
+  gx: string; gy: string; gz: string; hasG: boolean
+  sx: string; sy: string; sz: string; hasS: boolean
 }
 
 export interface AppState {
@@ -50,8 +82,19 @@ export interface AppState {
   /** true when refreshT was called with force (unit change / object switch) */
   tfForce: boolean
 
-  // light panel
+  // light panel (selected light, shown inside the properties panel)
   light: LightPanelState | null
+
+  // outliner (right column): one row per scene object / light
+  outliner: OutlinerItem[]
+  outFilter: string
+  outKind: 'all' | 'mesh' | 'poly' | 'light'
+
+  // properties panel: what is selected + its material slider values
+  item: ItemPropsState
+
+  // coords gizmo readout
+  coords: CoordsState
 
   // poly toolkit (selected poly object)
   polyVisible: boolean
@@ -75,6 +118,8 @@ export interface AppState {
 
   // global panel
   panelVisible: boolean
+  /** left "Global settings" drawer — collapsed until the upper-left button opens it */
+  globalOpen: boolean
   global: {
     wire: boolean
     snap: boolean
@@ -97,7 +142,7 @@ export interface AppState {
 }
 
 export const store = reactive<AppState>({
-  status: 'Alt+LMB orbit · Alt+MMB pan · Alt+RMB / wheel zoom · F focus',
+  status: 'Alt+LMB orbit · Alt+MMB pan · Alt+RMB / wheel zoom · F focus · H hide/show · Del delete',
   hint: true,
 
   tris: '0',
@@ -120,6 +165,14 @@ export const store = reactive<AppState>({
 
   light: null,
 
+  outliner: [],
+  outFilter: '',
+  outKind: 'all',
+
+  item: { kind: null, rough: '0.8', metal: '0', emc: '#000000', emiI: '1' },
+
+  coords: { gx: '0', gy: '0', gz: '0', hasG: false, sx: '0', sy: '0', sz: '0', hasS: false },
+
   polyVisible: false,
   poly: { face: null, faceCount: 0, tess: 1, uvTile: '1', dispScale: '0.03', rough: '0.8', scale: '0', editing: false, paint: false, mat: '', mask: '', brush: 120 },
   mats: [],
@@ -135,6 +188,7 @@ export const store = reactive<AppState>({
   blur: '3',
 
   panelVisible: true,
+  globalOpen: false,
   global: {
     wire: false,
     snap: true,
