@@ -86,7 +86,7 @@ export class SceneEngine {
     this.renderer = new THREE.WebGLRenderer({ antialias: true })
     this.renderer.outputEncoding = THREE.sRGBEncoding
     this.renderer.shadowMap.enabled = true
-    this.renderer.shadowMap.type = THREE.PCFShadowMap
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.25))
     wrap.appendChild(this.renderer.domElement)
@@ -152,6 +152,7 @@ export class SceneEngine {
       this.flyStep()
       this.controls.update()
       if (!this.camMode) this.objs.forEach((r: any) => { if (r.userData.poly) { polyKit.autoLod(r, this.camera); const hl = r.userData.polyHighlight; if (hl) hl.visible = !!hl.userData.want && !store.poly.paint } })
+      this.fitShadows()
       if (this.camMode) { this.dofStep(); this.composer.render() } else this.renderer.render(this.scene, this.camera)
     }
     loop()
@@ -257,7 +258,7 @@ export class SceneEngine {
       const cur: any = this.lastAim
       if (cur && cur !== root) { this.clearAim(cur) }
       this.lastAim = root
-      if (root && root.userData.poly && root.userData.polyData.faces.length) {
+      if (root && root.userData.poly && root.userData.polyData.faces.length && (root === this.sel || this.multi.includes(root))) {
         const fi = polyKit.triToFace(root, hit!.faceIndex)
         if (fi == null) return
         const u = root.userData, mode = store.poly.mode
@@ -896,6 +897,67 @@ export class SceneEngine {
     store.global.lightsOn = v
   }
 
+  private _fb = new THREE.Box3()
+  private _fo = new THREE.Box3()
+  private _fv = new THREE.Vector3()
+  private _fm = new THREE.Matrix4()
+  private _fo2 = new THREE.Vector3()
+
+  /** Fit each sun's shadow frustum tightly around the scene so texels are as small as possible (less acne, smaller bias needed). */
+  fitShadows() {
+    if (!store.global.shadow) return
+    const B = this._fb.makeEmpty()
+    this.objs.forEach((r: any) => { if (r.visible) B.union(this._fo.setFromObject(r)) })
+    if (B.isEmpty()) return
+    this.lgt.forEach((c: any) => {
+      if (!c.isDirectionalLight || !c.castShadow) return
+      c.updateWorldMatrix(true, false); c.target.updateWorldMatrix(true, false)
+      const eye = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld)
+      const tgt = new THREE.Vector3().setFromMatrixPosition(c.target.matrixWorld)
+      if (eye.distanceToSquared(tgt) < 1e-8) return
+      const view = this._fm.lookAt(eye, tgt, c.up).setPosition(eye).invert()
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity
+      for (let i = 0; i < 8; i++) {
+        const v = this._fv.set(i & 1 ? B.max.x : B.min.x, i & 2 ? B.max.y : B.min.y, i & 4 ? B.max.z : B.min.z).applyMatrix4(view)
+        x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); y0 = Math.min(y0, v.y); y1 = Math.max(y1, v.y); z0 = Math.min(z0, v.z); z1 = Math.max(z1, v.z)
+      }
+      const pad = .5, cam = c.shadow.camera, shd = c.shadow
+      let l = x0 - pad, r = x1 + pad, bo = y0 - pad, tp = y1 + pad
+      let n = -z1 - pad, f = -z0 + pad, span = Math.max(x1 - x0, y1 - y0) + 2 * pad
+      const sd = +store.global.shadowDist
+      if (sd > 0) {
+        // Shadow distance mode (huge scenes): one map follows the camera and covers only the first `sd` metres, like a Godot "max distance".
+        // Bounding sphere of the view-frustum slice [near, sd] -> rotation-stable, texel-snapped box -> no shimmering; beyond it surfaces are simply lit.
+        const cm = this.camera, dn = cm.near, df = Math.min(sd, cm.far)
+        const th = Math.tan(cm.fov * Math.PI / 360), tw = th * cm.aspect, k = tw * tw + th * th
+        const zc = Math.min(df, (1 + k) * (df + dn) / 2)
+        const rad = Math.sqrt((df - zc) * (df - zc) + k * df * df)
+        const cen = cm.getWorldDirection(this._fv).multiplyScalar(zc).add(cm.getWorldPosition(this._fo2)).applyMatrix4(view)
+        const texel = 2 * rad / shd.mapSize.x
+        const cx = Math.round(cen.x / texel) * texel, cy = Math.round(cen.y / texel) * texel
+        l = cx - rad; r = cx + rad; bo = cy - rad; tp = cy + rad
+        n = Math.max(-z1 - pad, -cen.z - 4 * rad); f = Math.min(-z0 + pad, -cen.z + rad + pad)
+        if (f <= n) f = n + 1
+        span = 2 * rad
+      }
+      if (!(cam.left === l && cam.right === r && cam.bottom === bo && cam.top === tp && cam.near === n && cam.far === f)) {
+        Object.assign(cam, { left: l, right: r, bottom: bo, top: tp, near: n, far: f })
+        cam.updateProjectionMatrix()
+      }
+      // big scenes: keep texel size ~2.5 cm or smaller (step the map up to 4096, with hysteresis); bias values are left as authored
+      const cur = shd.mapSize.x
+      let want = cur
+      if (span / cur > .025 && cur < 4096) want = cur * 2
+      else if (cur > 2048 && span / (cur / 2) < .018) want = cur / 2
+      if (want !== cur) { shd.mapSize.set(want, want); if (shd.map) { shd.map.dispose(); shd.map = null } }
+      // bias is authored for ~60 m depth range / ~2.5 cm texels. Only in shadow-distance mode keep the same world-space bias for the other range / texel size.
+      const nb = sd > 0 ? Math.min(.3, Math.max(.01, span / shd.mapSize.x * 1.5)) : .01
+      const bb = sd > 0 ? .0002 * Math.min(1, 60 / Math.max(1, f - n)) : .0002
+      if (shd.normalBias !== nb) shd.normalBias = nb
+      if (shd.bias !== bb) shd.bias = bb
+    })
+  }
+
   addLight(type: LightType, pos: THREE.Vector3, quiet?: boolean) {
     if (!this.lightsOn) this.setLights(true)
     const c: any = type === 'point' ? new THREE.PointLight(0xffffff, 1.5, 0)
@@ -917,11 +979,11 @@ export class SceneEngine {
     }
     c.castShadow = store.global.shadow && c.userData.cast
     const shd = c.shadow
-    shd.bias = -.0005
-    shd.normalBias = .02
+    shd.bias = .0002
+    shd.normalBias = .01
     if (type === 'directional') {
       shd.mapSize.set(2048, 2048)
-      Object.assign(shd.camera, { left: -15, right: 15, top: 15, bottom: -15, near: .5, far: 100 })
+      Object.assign(shd.camera, { left: -15, right: 15, top: 15, bottom: -15, near: 1, far: 50 })
       shd.camera.updateProjectionMatrix()
     } else shd.mapSize.set(1024, 1024)
     this.scene.add(c)
@@ -1577,17 +1639,21 @@ export class SceneEngine {
   }
 
   async bakeLight() {
-    const lights = this.lgt.filter((c: any) => c.intensity > 0).map((c: any) => {
+    // lights are zeroed (userData.off / userData.I) while "Lights" is off or after a previous bake, so read the stored intensity.
+    // Hiding a light in the outliner only hides its gizmo (it still lights the scene), so hidden lights are baked too.
+    // The global Shadows toggle is ignored on purpose; the per-light "Cast shadows" flag, colour, intensity, range and cone are used.
+    const lights = this.lgt.filter((c: any) => (c.userData.off ? c.userData.I : c.intensity) > 0).map((c: any) => {
       c.updateMatrixWorld(true)
       const pos = c.getWorldPosition(new THREE.Vector3())
       const tp = c.target ? c.target.getWorldPosition(new THREE.Vector3()) : pos.clone()
       const t = c.userData.ltype
       const ang = c.angle ?? 0.5, pen = c.penumbra ?? 0
+      const I = c.userData.off ? c.userData.I : c.intensity
       return {
-        type: t, pos, color: c.color.clone(), shadow: true,
+        type: t, pos, color: c.color.clone(), shadow: c.userData.cast !== false,
         dir: t === 'directional' ? pos.clone().sub(tp).normalize() : tp.clone().sub(pos).normalize(),
-        k: c.intensity * bakeCfg.light,
-        dist: c.distance || 0, decay: c.decay ?? 2,
+        k: I * bakeCfg.light,
+        dist: c.distance || 0, decay: c.decay ?? 1,
         cosOuter: Math.cos(ang), cosInner: Math.cos(ang * (1 - pen)),
       } as any
     })

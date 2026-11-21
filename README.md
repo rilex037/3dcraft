@@ -240,9 +240,16 @@ displacement is baked by tessellation density only).
 ## Materials & masks (`assets/` → `materials.3dmat`)
 
 **Materials** — drop images into `assets/mats/` named `<material>_<map>.<ext>`: the prefix is the
-material, the suffix is the map type — `_a` albedo, `_h` height, `_r` roughness
-(e.g. `ground1_a.jpg`, `ground1_h.png`, `ground1_r.png`, `wall1_a.png`). Missing
+material, the suffix is the map type — `_a` albedo, `_h` height, `_r` roughness, `_n` normal
+(e.g. `ground1_a.jpg`, `ground1_h.png`, `ground1_r.png`, `ground1_n.png`, `wall1_a.png`). Missing
 maps fall back to defaults.
+
+`_n` is a tangent-space normal map, **OpenGL convention (green = +Y up)**. It is sampled with the same
+world-space triplanar projection as the other maps, blended by paint weights like albedo/roughness, and
+merged into the surface normal per dominant axis (whiteout blend). Where a material has a normal map the
+height-derived bump lighting is faded out (the normal map already carries that detail); displacement still
+uses `_h`. GLB export bakes the result into a `normalTexture` (PNG) when any used material has an `_n` map.
+Normal layers are RGBA8 (4 MB each at 1024²) like albedo, so they add to the resident-material memory.
 
 **Masks** — drop images into `assets/masks/` (any name; a leading `mask_` is stripped, so
 `mask_dirt_splatter.png` → `dirt_splatter`). A mask's value is its alpha channel when the image

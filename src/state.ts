@@ -126,6 +126,8 @@ export interface AppState {
     grid: boolean
     lightsOn: boolean
     shadow: boolean
+    /** metres from the camera that get sun shadows; 0 = fit the whole scene */
+    shadowDist: number
     am: string
     en: string
     ex: string
@@ -195,6 +197,7 @@ export const store = reactive<AppState>({
     grid: true,
     lightsOn: true,
     shadow: true,
+    shadowDist: 0,
     am: '0.4',
     en: '1',
     ex: '1',

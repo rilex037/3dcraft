@@ -109,7 +109,7 @@ export async function saveProject(e: IOCtx) {
   }))
   if (e.envSrc) { z.file('env/' + e.envSrc.name, e.envSrc); P.env = 'env/' + e.envSrc.name }
   const g = store.global
-  P.g = { mode: e.mode, wire: g.wire, grid: g.grid, shadow: g.shadow, am: g.am, en: g.en, ex: g.ex, bg: g.bg, bgenv: g.bgenv, tool: e.tool, snap: g.snap, tu: store.tu }
+  P.g = { mode: e.mode, wire: g.wire, grid: g.grid, shadow: g.shadow, sd: g.shadowDist, am: g.am, en: g.en, ex: g.ex, bg: g.bg, bgenv: g.bgenv, tool: e.tool, snap: g.snap, tu: store.tu }
   P.cam = { p: (e.camMode ? e.viewCam.p : e.camera.position).toArray(), t: (e.camMode ? e.viewCam.t : e.controls.target).toArray() }
   const shc = e.camMode ? { p: e.camera.position, t: e.controls.target, f: e.fTarget, lens: +store.lens, blur: +store.blur } : e.shot
   P.shot = shc && { p: shc.p.toArray(), t: shc.t.toArray(), f: shc.f, lens: shc.lens, blur: shc.blur }
@@ -153,6 +153,7 @@ export async function loadProject(e: IOCtx, file: File) {
   e.grid.visible = g.grid
   if (g.shadow != null) store.global.shadow = g.shadow
   if (g.snap != null) store.global.snap = g.snap
+  store.global.shadowDist = +g.sd || 0
   if (g.tu) store.tu = g.tu
   store.global.am = g.am; store.global.en = g.en; store.global.ex = g.ex; store.global.bg = g.bg
   store.global.bgenv = g.bgenv
@@ -249,7 +250,7 @@ export async function exportGLB(e: any) {
       // for export is shown to the exporter and re-hidden afterwards
       if (!r.visible) { r.visible = true; restore.push(() => { r.visible = false }) }
       if (r.userData.poly) {
-        const { geo, albedo, rough } = polyKit.bakePoly(r)
+        const { geo, albedo, rough, normal } = polyKit.bakePoly(r)
         const tex = (c: HTMLCanvasElement) => {
           const t = new THREE.CanvasTexture(c)
           t.flipY = false          // UVs are written in glTF convention (v runs down the image)
@@ -259,6 +260,11 @@ export async function exportGLB(e: any) {
         }
         const ta = tex(albedo); ta.encoding = THREE.sRGBEncoding
         const mat = new THREE.MeshStandardMaterial({ map: ta, roughnessMap: tex(rough), roughness: 1, metalness: 0 })
+        if (normal) {
+          const tn = tex(normal)
+          tn.format = THREE.RGBAFormat // PNG: JPEG artefacts would show in a normal map
+          mat.normalMap = tn
+        }
         const mesh = new THREE.Mesh(geo, mat)
         mesh.name = r.userData.name
         const g = new THREE.Group()

@@ -168,6 +168,7 @@ export function makeCube(pos: THREE.Vector3, matName: string | null = null): any
   root.position.copy(pos)
   root.scale.setScalar(1) // 1 m voxel (scene units are meters); pushes are local so chunks always match cube size
   polyShader(root, mat)
+  makeShadowMats(root)
   rebuild(root)
   if (matName && matLib.index(matName) >= 0) { // a new block mesh starts with the selected material, not blank
     const pd: PolyData = root.userData.polyData
@@ -1233,6 +1234,7 @@ function bindLib(shader: any) {
   shader.uniforms.uAlbedoArr.value = matLib.albedo
   shader.uniforms.uHeightArr.value = matLib.height
   shader.uniforms.uRoughArr.value = matLib.rough
+  shader.uniforms.uNormArr.value = matLib.normal
 }
 
 // ---------- editing operations ----------
@@ -1320,52 +1322,23 @@ export function worldStep(root: any, step = EXTRUDE_STEP): number {
   return step / avg
 }
 
-/**
- * Triplanar poly material. Albedo, roughness and displacement come from the
- * shared material-library texture arrays; the layer is a per-vertex attribute
- * (aMat for colour/roughness, aDMat for displacement). All maps are sampled
- * from WORLD-space position with the same canonical per-axis projection
- * (x→(z,y), y→(x,z), z→(x,y)) × UV-tile, so texel density is world-uniform at
- * any object scale. Displacement runs along the smooth welded normals with
- * one owner material per position → continuous, no cracks at material borders.
- */
-function polyShader(root: any, mat: any) {
-  const NL = '\n'
-  const TB = '    '
-  const u = root.userData
-  mat.onBeforeCompile = (shader: any) => {
-    shader.uniforms.uAlbedoArr = { value: matLib.albedo }
-    shader.uniforms.uHeightArr = { value: matLib.height }
-    shader.uniforms.uRoughArr = { value: matLib.rough }
-    shader.uniforms.uPaintW = { value: u.pl ? u.pl.wTex : null }
-    shader.uniforms.uTile = { value: u.uvTile || 1 }
-    shader.uniforms.uDispScale = { value: u.dispScale ?? 0.03 }
-    shader.uniforms.uBump = { value: u.bump ?? 1 }
-    shader.uniforms.uVtxStep = { value: 1 / ((u.tess || 1) * (u.lod || 1)) }
-    const sc = root.scale || new THREE.Vector3(1, 1, 1)
-    shader.uniforms.uScaleAvg = { value: (Math.abs(sc.x) + Math.abs(sc.y) + Math.abs(sc.z)) / 3 || 1 }
-    shader.vertexShader = [
-      'precision highp sampler2DArray;',
-      'uniform sampler2DArray uHeightArr;',
-      'uniform sampler2D uPaintW;',
-      'uniform float uDispScale;',
-      'uniform float uTile;',
-      'uniform float uScaleAvg;',
-      'uniform float uVtxStep;',
-      'attribute float aMat;',
-      'attribute vec2 aPUV;',
-      'attribute vec4 aPIds;',
-      'attribute vec3 aSN;',
-      'attribute float aEdge;',
-      'attribute float aDMat;',
-      'varying vec4 vPIds;',
-      'varying float vMat;',
-      'varying vec2 vPUV;',
-      'varying vec3 vWorldPos;',
-    ].join(NL) + NL + shader.vertexShader
-      .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = aSN;')
-      .replace('#include <uv_vertex>', '#include <uv_vertex>' + NL + TB + 'vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;' + NL + TB + 'vMat = aMat;' + NL + TB + 'vPUV = aPUV;' + NL + TB + 'vPIds = aPIds;')
-      .replace('#include <begin_vertex>', ['#include <begin_vertex>',
+const DISP_VERT_DECL = [
+  'precision highp sampler2DArray;',
+  'uniform sampler2DArray uHeightArr;',
+  'uniform sampler2D uPaintW;',
+  'uniform float uDispScale;',
+  'uniform float uTile;',
+  'uniform float uScaleAvg;',
+  'uniform float uVtxStep;',
+  'attribute float aMat;',
+  'attribute vec2 aPUV;',
+  'attribute vec4 aPIds;',
+  'attribute float aEdge;',
+  'attribute float aDMat;',
+].join('\n')
+
+/** Vertex displacement, shared by the visible material and the shadow depth materials. */
+const DISP_VERT: string[] = [
         '  #ifdef HAS_LIB',
         '  vec4 pwV = texture2D(uPaintW, aPUV);',
         '  if (aEdge > 0.5) pwV = vec4(0.0);',
@@ -1387,11 +1360,97 @@ function polyShader(root: any, mat: any) {
         '    }',
         '    transformed += normal * (hh - 0.5) * uDispScale / uScaleAvg;',
         '  }',
-        '  #endif'].join(NL))
+        '  #endif'
+]
+
+function shared(root: any) {
+  const u = root.userData
+  return u.shU || (u.shU = {
+    uHeightArr: { value: null }, uPaintW: { value: null }, uTile: { value: 1 },
+    uDispScale: { value: 0.03 }, uScaleAvg: { value: 1 }, uVtxStep: { value: 1 },
+  })
+}
+
+/** Depth/distance materials so shadow maps displace exactly like the visible surface. */
+function makeShadowMats(root: any) {
+  const SU = shared(root)
+  const patch = (shader: any) => {
+    Object.assign(shader.uniforms, SU)
+    shader.vertexShader = DISP_VERT_DECL + '\n' + shader.vertexShader
+      .replace('#include <begin_vertex>', ['#include <begin_vertex>', ...DISP_VERT].join('\n'))
+  }
+  const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking })
+  const c = new THREE.MeshDistanceMaterial()
+  d.onBeforeCompile = c.onBeforeCompile = patch
+  d.defines = {}; c.defines = {}
+  root.userData.shadowMats = [d, c]
+  const mesh = root.children[0].children[0]
+  mesh.customDepthMaterial = d
+  mesh.customDistanceMaterial = c
+}
+
+function syncShadowDefines(root: any, lib: boolean) {
+  for (const m of (root.userData.shadowMats || [])) {
+    const has = m.defines.HAS_LIB !== undefined
+    if (lib && !has) { m.defines.HAS_LIB = ' '; m.needsUpdate = true }
+    if (!lib && has) { delete m.defines.HAS_LIB; m.needsUpdate = true }
+  }
+}
+
+/**
+ * Triplanar poly material. Albedo, roughness and displacement come from the
+ * shared material-library texture arrays; the layer is a per-vertex attribute
+ * (aMat for colour/roughness, aDMat for displacement). All maps are sampled
+ * from WORLD-space position with the same canonical per-axis projection
+ * (x→(z,y), y→(x,z), z→(x,y)) × UV-tile, so texel density is world-uniform at
+ * any object scale. Displacement runs along the smooth welded normals with
+ * one owner material per position → continuous, no cracks at material borders.
+ */
+function polyShader(root: any, mat: any) {
+  const NL = '\n'
+  const TB = '    '
+  const u = root.userData
+  mat.onBeforeCompile = (shader: any) => {
+    shader.uniforms.uAlbedoArr = { value: matLib.albedo }
+    shader.uniforms.uRoughArr = { value: matLib.rough }
+    shader.uniforms.uNormArr = { value: matLib.normal }
+    shader.uniforms.uBump = { value: u.bump ?? 1 }
+    const SU = shared(root)
+    SU.uHeightArr.value = matLib.height
+    SU.uPaintW.value = u.pl ? u.pl.wTex : null
+    SU.uTile.value = u.uvTile || 1
+    SU.uDispScale.value = u.dispScale ?? 0.03
+    SU.uVtxStep.value = 1 / ((u.tess || 1) * (u.lod || 1))
+    const sc = root.scale || new THREE.Vector3(1, 1, 1)
+    SU.uScaleAvg.value = (Math.abs(sc.x) + Math.abs(sc.y) + Math.abs(sc.z)) / 3 || 1
+    Object.assign(shader.uniforms, SU)
+    shader.vertexShader = [
+      'precision highp sampler2DArray;',
+      'uniform sampler2DArray uHeightArr;',
+      'uniform sampler2D uPaintW;',
+      'uniform float uDispScale;',
+      'uniform float uTile;',
+      'uniform float uScaleAvg;',
+      'uniform float uVtxStep;',
+      'attribute float aMat;',
+      'attribute vec2 aPUV;',
+      'attribute vec4 aPIds;',
+      'attribute vec3 aSN;',
+      'attribute float aEdge;',
+      'attribute float aDMat;',
+      'varying vec4 vPIds;',
+      'varying float vMat;',
+      'varying vec2 vPUV;',
+      'varying vec3 vWorldPos;',
+    ].join(NL) + NL + shader.vertexShader
+      .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = aSN;')
+      .replace('#include <uv_vertex>', '#include <uv_vertex>' + NL + TB + 'vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;' + NL + TB + 'vMat = aMat;' + NL + TB + 'vPUV = aPUV;' + NL + TB + 'vPIds = aPIds;')
+      .replace('#include <begin_vertex>', ['#include <begin_vertex>', ...DISP_VERT].join(NL))
     shader.fragmentShader = [
       'precision highp sampler2DArray;',
       'uniform sampler2DArray uAlbedoArr;',
       'uniform sampler2DArray uRoughArr;',
+      'uniform sampler2DArray uNormArr;',
       'uniform sampler2D uPaintW;',
       'uniform sampler2DArray uHeightArr;',
       'uniform float uDispScale;',
@@ -1401,6 +1460,15 @@ function polyShader(root: any, mat: any) {
       'varying float vMat;',
       'varying vec2 vPUV;',
       'varying vec3 vWorldPos;',
+      // tangent-space normal layer: xyz decoded to -1..1, a = 1 when the layer has a real normal map
+      'vec4 polyNrm(float layer, vec2 uv) { vec4 s = texture(uNormArr, vec3(uv, layer)); return vec4(s.rgb * 2.0 - 1.0, s.a); }',
+      // whiteout blend of a tangent normal into world normal wn for the dominant triplanar axis
+      // (same projections as albedo: x->(z,y), y->(x,z), z->(x,y))
+      'vec3 polyWorldNormal(vec3 tn, vec3 wn, vec3 an) {',
+      '  if (an.x >= an.y && an.x >= an.z) { vec3 t = vec3(tn.xy + wn.zy, abs(tn.z) * wn.x); return vec3(t.z, t.y, t.x); }',
+      '  if (an.y >= an.z) { vec3 t = vec3(tn.xy + wn.xz, abs(tn.z) * wn.y); return vec3(t.x, t.z, t.y); }',
+      '  vec3 t = vec3(tn.xy + wn.xy, abs(tn.z) * wn.z); return t;',
+      '}',
     ].join(NL) + NL + shader.fragmentShader
       .replace('#include <map_fragment>', ['{',
         '  vec3 base = vec3(0.604, 0.627, 0.651);',
@@ -1426,24 +1494,39 @@ function polyShader(root: any, mat: any) {
         '}'].join(NL))
       .replace('#include <normal_fragment_begin>', ['#include <normal_fragment_begin>',
         '#if defined(HAS_LIB) && !defined(POLY_UNLIT)',
-        'if (uBump > 0.0 && uDispScale > 0.0) {',
-        '  vec3 anB = abs(normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos))));',
-        '  vec2 duvB = (anB.x >= anB.y && anB.x >= anB.z ? vWorldPos.zy : (anB.y >= anB.z ? vWorldPos.xz : vWorldPos.xy)) * uTile;',
-        '  vec4 pwB = texture2D(uPaintW, vPUV);',
-        '  float pSB = pwB.r + pwB.g + pwB.b + pwB.a;',
-        '  if (pSB > 1.0) pwB /= pSB;',
-        '  float wsB = min(pSB, 1.0);',
+        'vec3 anB = abs(normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos))));',
+        'vec2 duvB = (anB.x >= anB.y && anB.x >= anB.z ? vWorldPos.zy : (anB.y >= anB.z ? vWorldPos.xz : vWorldPos.xy)) * uTile;',
+        'vec4 pwB = texture2D(uPaintW, vPUV);',
+        'float pSB = pwB.r + pwB.g + pwB.b + pwB.a;',
+        'if (pSB > 1.0) pwB /= pSB;',
+        'float wsB = min(pSB, 1.0);',
+        // normal maps: weighted tangent normals of the base + painted layers (layers without a map = flat, coverage 0)
+        'vec4 nmB = vMat > -0.5 ? polyNrm(floor(vMat + 0.5), duvB) : vec4(0.0, 0.0, 1.0, 0.0);',
+        'vec4 nmA = nmB * (1.0 - wsB);',
+        'if (pwB.r > 0.002 && vPIds.x > -0.5) nmA += pwB.r * polyNrm(floor(vPIds.x + 0.5), duvB);',
+        'if (pwB.g > 0.002 && vPIds.y > -0.5) nmA += pwB.g * polyNrm(floor(vPIds.y + 0.5), duvB);',
+        'if (pwB.b > 0.002 && vPIds.z > -0.5) nmA += pwB.b * polyNrm(floor(vPIds.z + 0.5), duvB);',
+        'if (pwB.a > 0.002 && vPIds.w > -0.5) nmA += pwB.a * polyNrm(floor(vPIds.w + 0.5), duvB);',
+        'float nmCov = clamp(nmA.a, 0.0, 1.0);',
+        // height-derived bump, faded out where a real normal map already supplies the detail
+        'if (uBump > 0.0 && uDispScale > 0.0 && nmCov < 0.999) {',
         '  float hB = (vMat > -0.5 ? texture(uHeightArr, vec3(duvB, floor(vMat + 0.5))).r : 0.5) * (1.0 - wsB);',
         '  if (pwB.r > 0.002 && vPIds.x > -0.5) hB += pwB.r * texture(uHeightArr, vec3(duvB, floor(vPIds.x + 0.5))).r;',
         '  if (pwB.g > 0.002 && vPIds.y > -0.5) hB += pwB.g * texture(uHeightArr, vec3(duvB, floor(vPIds.y + 0.5))).r;',
         '  if (pwB.b > 0.002 && vPIds.z > -0.5) hB += pwB.b * texture(uHeightArr, vec3(duvB, floor(vPIds.z + 0.5))).r;',
         '  if (pwB.a > 0.002 && vPIds.w > -0.5) hB += pwB.a * texture(uHeightArr, vec3(duvB, floor(vPIds.w + 0.5))).r;',
-        '  vec2 dH = vec2(dFdx(hB), dFdy(hB)) * uDispScale * uBump;',
+        '  vec2 dH = vec2(dFdx(hB), dFdy(hB)) * uDispScale * uBump * (1.0 - nmCov);',
         '  vec3 sX = dFdx(-vViewPosition), sY = dFdy(-vViewPosition);',
         '  vec3 R1 = cross(sY, normal), R2 = cross(normal, sX);',
         '  float detB = dot(sX, R1) * faceDirection;',
         '  vec3 grad = sign(detB) * (dH.x * R1 + dH.y * R2);',
         '  normal = normalize(abs(detB) * normal - grad);',
+        '}',
+        // apply the blended tangent normal on top (world space, then back to view space)
+        'if (nmCov > 0.002) {',
+        '  vec3 tnB = nmA.xyz; float tl = length(tnB); tnB = tl > 1e-4 ? tnB / tl : vec3(0.0, 0.0, 1.0);',
+        '  vec3 wnB = normalize(inverseTransformDirection(normal, viewMatrix));',
+        '  normal = normalize(transformDirection(polyWorldNormal(tnB, wnB, anB), viewMatrix));',
         '}',
         '#endif'].join(NL))
       .replace('#include <roughnessmap_fragment>', ['float roughnessFactor = roughness;',
@@ -1497,6 +1580,7 @@ export function applyShading(root: any, mode: string, wire: boolean, env: number
   const lib = matLib.count > 0
   if (lib && !mat.defines.HAS_LIB) { mat.defines.HAS_LIB = ' '; mat.needsUpdate = true }
   if (!lib && mat.defines.HAS_LIB !== undefined) { delete mat.defines.HAS_LIB; mat.needsUpdate = true }
+  syncShadowDefines(root, lib)
   mat.flatShading = lib && matLib.hasH.some(Boolean)
   const sh = mat.userData.shader
   if (sh) bindLib(sh)
@@ -1594,6 +1678,7 @@ export function deserializePoly(root: any, d: any) {
   const mat: any = root.children[0].children[0].material
   if (d.rough != null) { u.rough = d.rough; mat.roughness = d.rough }
   polyShader(root, mat)
+  { const SU = shared(root); SU.uTile.value = u.uvTile; SU.uDispScale.value = u.dispScale; SU.uVtxStep.value = 1 / ((u.tess || 1) * (u.lod || 1)) }
   rebuild(root)
 }
 
@@ -1625,7 +1710,7 @@ const FLAT = [154, 160, 166]
  * painted materials baked into one albedo + one roughness image. The result
  * needs no shader and no library to look right in any glTF viewer.
  */
-export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCanvasElement; rough: HTMLCanvasElement } {
+export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCanvasElement; rough: HTMLCanvasElement; normal: HTMLCanvasElement | null } {
   const u = root.userData, pd: PolyData = u.polyData
   const mesh: THREE.Mesh = root.children[0].children[0]
   root.updateMatrixWorld(true)
@@ -1732,6 +1817,10 @@ export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCa
   ca.width = cr.width = AW; ca.height = cr.height = AH
   const ga = ca.getContext('2d')!, gr = cr.getContext('2d')!
   const ia = ga.createImageData(AW, AH), ir = gr.createImageData(AW, AH)
+  // normal atlas (glTF tangent space, +Y = image up): only written when some used material has a _n map
+  const cn = document.createElement('canvas'); cn.width = AW; cn.height = AH
+  const gn = cn.getContext('2d')!, inn = gn.createImageData(AW, AH)
+  let anyN = false
   const baseRough = u.rough ?? 0.8
   const lmap = libMap(u)
   const Pw = new THREE.Vector3(), nW = new THREE.Vector3()
@@ -1742,9 +1831,16 @@ export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCa
     const ax = Math.abs(nW.x), ay = Math.abs(nW.y), az = Math.abs(nW.z)
     const X = ax >= ay && ax >= az ? 0 : (ay >= az ? 1 : 2)
     const x0 = (fi % cols) * T, y0 = Math.floor(fi / cols) * T
+    // tile tangent frame in world space: T = +u, B = image-up = decreasing atlas v, N = face normal
+    const fP0 = quadPoint(pd, o, 0.5, 0.5).applyMatrix4(MW)
+    const fT = quadPoint(pd, o, 1, 0.5).applyMatrix4(MW).sub(fP0)
+    const fB = quadPoint(pd, o, 0.5, 1).applyMatrix4(MW).sub(fP0).negate()
+    fT.addScaledVector(nW, -fT.dot(nW)).normalize()
+    fB.addScaledVector(nW, -fB.dot(nW)).addScaledVector(fT, -fB.dot(fT)).normalize()
     for (let py = 0; py < T; py++) for (let px = 0; px < T; px++) {
       const fu = (px - PAD + 0.5) / S, fv = (py - PAD + 0.5) / S // outside [0,1] = padding (extrapolated)
       let r = FLAT[0], g = FLAT[1], bl = FLAT[2], ro = baseRough
+      let nr = 128, ng = 128, nb = 255
       const pws = [0, 0, 0, 0], pls = [-1, -1, -1, -1]
       let psum = 0
       if (ptile) for (let c = 0; c < 4; c++) { const l = ptile.ids[c] ? lmap[ptile.ids[c]] - 1 : -1; if (l >= 0) { pws[c] = tileW(ptile, c, fu, fv) / 255; pls[c] = l; psum += pws[c] } }
@@ -1770,18 +1866,44 @@ export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCa
           r = enc(lr); g = enc(lg); bl = enc(lb); rf = rr
         }
         ro = baseRough * rf
+        // normal map: same weighted blend of tangent normals as the viewport, whiteout-merged into the
+        // face normal on the dominant triplanar axis, then re-expressed in this tile's tangent frame
+        let tx = 0, ty = 0, tz = 0, cov = 0
+        const addN = (l: number, k: number) => {
+          const b = matLib.cpuN[l]
+          tx += k * (sample(b, 4, 0, tu, tv) / 127.5 - 1); ty += k * (sample(b, 4, 1, tu, tv) / 127.5 - 1)
+          tz += k * (sample(b, 4, 2, tu, tv) / 127.5 - 1); cov += k * sample(b, 4, 3, tu, tv) / 255
+        }
+        if (m >= 0) addN(m, 1 - psum)
+        for (let c = 0; c < 4; c++) if (pls[c] >= 0 && pws[c] > 0.002) addN(pls[c], pws[c])
+        if (cov > 0.002) {
+          anyN = true
+          const tl = Math.hypot(tx, ty, tz)
+          if (tl > 1e-4) { tx /= tl; ty /= tl; tz /= tl } else { tx = 0; ty = 0; tz = 1 }
+          let wx: number, wy: number, wz: number
+          if (X === 0) { wx = Math.abs(tz) * nW.x; wy = ty + nW.y; wz = tx + nW.z }
+          else if (X === 1) { wx = tx + nW.x; wy = Math.abs(tz) * nW.y; wz = ty + nW.z }
+          else { wx = tx + nW.x; wy = ty + nW.y; wz = Math.abs(tz) * nW.z }
+          const wl = Math.hypot(wx, wy, wz) || 1
+          wx /= wl; wy /= wl; wz /= wl
+          const ox = wx * fT.x + wy * fT.y + wz * fT.z
+          const oy = wx * fB.x + wy * fB.y + wz * fB.z
+          const oz = wx * nW.x + wy * nW.y + wz * nW.z
+          nr = Math.round((ox * 0.5 + 0.5) * 255); ng = Math.round((oy * 0.5 + 0.5) * 255); nb = Math.round((oz * 0.5 + 0.5) * 255)
+        }
       }
       const di = ((y0 + py) * AW + x0 + px) * 4
+      inn.data[di] = nr; inn.data[di + 1] = ng; inn.data[di + 2] = nb; inn.data[di + 3] = 255
       ia.data[di] = r; ia.data[di + 1] = g; ia.data[di + 2] = bl; ia.data[di + 3] = 255
       ir.data[di] = 255; ir.data[di + 1] = Math.round(Math.min(1, ro) * 255); ir.data[di + 2] = 0; ir.data[di + 3] = 255 // glTF: G = roughness, B = metalness
     }
   }
-  ga.putImageData(ia, 0, 0); gr.putImageData(ir, 0, 0)
+  ga.putImageData(ia, 0, 0); gr.putImageData(ir, 0, 0); gn.putImageData(inn, 0, 0)
 
   const geo = new THREE.BufferGeometry()
   geo.setAttribute('position', new THREE.BufferAttribute(outP, 3))
   geo.setAttribute('normal', new THREE.BufferAttribute(outN, 3))
   geo.setAttribute('uv', new THREE.BufferAttribute(outUV, 2))
   if (outIdx) geo.setIndex(outIdx)
-  return { geo, albedo: ca, rough: cr }
+  return { geo, albedo: ca, rough: cr, normal: anyN ? cn : null }
 }

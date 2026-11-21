@@ -29,6 +29,8 @@ function onLightSettings() { eng().lights() }
     <div class="row">
       <label title="Move 0.2 · Rotate 5° · Scale 0.2"><input type="checkbox" id="snap" v-model="g.snap" @change="onSnap" />Snap</label>
     </div>
+    <label title="0 = shadows cover the whole scene. For big scenes set a distance: the sun shadow follows the camera and only covers this many metres (sharper, supports km-sized scenes).">Shadow distance <span>{{ g.shadowDist > 0 ? g.shadowDist + ' m' : 'whole scene' }}</span></label>
+    <input type="range" id="shd" min="0" max="2000" step="10" v-model.number="g.shadowDist" />
     <hr />
     <label>Ambient <span>{{ g.am }}</span></label>
     <input type="range" id="am" min="0" max="3" step="0.05" v-model="g.am" @input="onLightSettings" />

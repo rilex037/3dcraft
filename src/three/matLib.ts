@@ -4,7 +4,7 @@ import { store } from '../state'
 /**
  * Material library read from the packed `materials.3dmat` file
  * (see scripts/packmats.mjs). Each material = albedo (_a) + height (_h) +
- * roughness (_r). All maps of all materials live in three shared
+ * roughness (_r) + optional normal map (_n, tangent space, +Y up). All maps of all materials live in three shared
  * texture arrays (one layer per material) so a single poly mesh can show
  * any number of painted materials in ONE draw call with stitched displacement.
  *
@@ -24,9 +24,12 @@ export const matLib = {
   cpuA: [] as Uint8Array[],   // RGBA
   cpuH: [] as Uint8Array[],   // R
   cpuR: [] as Uint8Array[],   // R (roughness)
+  cpuN: [] as Uint8Array[],   // RGBA: xyz = tangent-space normal, A = 255 when the material has a real normal map (0 = flat default)
+  hasN: [] as boolean[],
   albedo: null as THREE.DataTexture2DArray | null,
   height: null as THREE.DataTexture2DArray | null,
   rough: null as THREE.DataTexture2DArray | null,
+  normal: null as THREE.DataTexture2DArray | null,
   /** blend masks: one R8 layer each (0 = base shows, 255 = overlay material shows) */
   maskNames: [] as string[],
   cpuM: [] as Uint8Array[],
@@ -116,7 +119,7 @@ let cat: CatEntry[] = []
 let catIdx = new Map<string, number>()
 let packBuf: ArrayBuffer | null = null
 let packBase = 0
-interface Decoded { a: Uint8Array; h: Uint8Array; r: Uint8Array; hasH: boolean }
+interface Decoded { a: Uint8Array; h: Uint8Array; r: Uint8Array; n: Uint8Array; hasH: boolean; hasN: boolean }
 const cache = new Map<string, Decoded>()
 let chain: Promise<any> = Promise.resolve()
 
@@ -125,32 +128,35 @@ const blobOf = (e: any) => new Blob([new Uint8Array(packBuf!, packBase + e.o, e.
 async function decodeMat(name: string): Promise<Decoded> {
   const m = cat[catIdx.get(name)!].m
   const sz = RES * RES
-  const a = new Uint8Array(sz * 4), h = new Uint8Array(sz), r = new Uint8Array(sz)
+  const a = new Uint8Array(sz * 4), h = new Uint8Array(sz), r = new Uint8Array(sz), n = new Uint8Array(sz * 4)
   let apix: Uint8ClampedArray | null = null
   if (m.a) { apix = await decode(blobOf(m.a)); flipRows(apix, a, 4, 4, 0) }
   else for (let p = 0; p < sz; p++) { a[p * 4] = GRAY[0]; a[p * 4 + 1] = GRAY[1]; a[p * 4 + 2] = GRAY[2]; a[p * 4 + 3] = 255 }
   if (m.h) flipRows(await decode(blobOf(m.h)), h, 1, 4, 0); else h.fill(128)
   if (m.r) flipRows(await decode(blobOf(m.r)), r, 1, 4, 1); else r.fill(255)
+  if (m.n) flipRows(await decode(blobOf(m.n)), n, 4, 4, 0) // alpha forced to 255 = "has a normal map"
+  else for (let p = 0; p < sz; p++) { n[p * 4] = 128; n[p * 4 + 1] = 128; n[p * 4 + 2] = 255; n[p * 4 + 3] = 0 } // flat, coverage 0
   const i = catIdx.get(name)!
   if (!m.th && apix && !store.matThumbs[i]) { const u = await thumbFromPixels(apix); thumbUrls.push(u); store.matThumbs[i] = u }
-  return { a, h, r, hasH: !!m.h }
+  return { a, h, r, n, hasH: !!m.h, hasN: !!m.n }
 }
 
 function rebuildArrays(next: string[]) {
   const n = next.length, sz = RES * RES
-  matLib.albedo && matLib.albedo.dispose(); matLib.height && matLib.height.dispose(); matLib.rough && matLib.rough.dispose()
-  const A = new Uint8Array(n * sz * 4), H = new Uint8Array(n * sz), R = new Uint8Array(n * sz)
-  const cA: Uint8Array[] = [], cH: Uint8Array[] = [], cR: Uint8Array[] = [], hasH: boolean[] = []
+  matLib.albedo && matLib.albedo.dispose(); matLib.height && matLib.height.dispose(); matLib.rough && matLib.rough.dispose(); matLib.normal && matLib.normal.dispose()
+  const A = new Uint8Array(n * sz * 4), H = new Uint8Array(n * sz), R = new Uint8Array(n * sz), N = new Uint8Array(n * sz * 4)
+  const cA: Uint8Array[] = [], cH: Uint8Array[] = [], cR: Uint8Array[] = [], cN: Uint8Array[] = [], hasH: boolean[] = [], hasN: boolean[] = []
   next.forEach((nm, i) => {
     const d = cache.get(nm)!
-    const a = A.subarray(i * sz * 4, (i + 1) * sz * 4), h = H.subarray(i * sz, (i + 1) * sz), r = R.subarray(i * sz, (i + 1) * sz)
-    a.set(d.a); h.set(d.h); r.set(d.r)
-    cA.push(a); cH.push(h); cR.push(r); hasH.push(d.hasH)
+    const a = A.subarray(i * sz * 4, (i + 1) * sz * 4), h = H.subarray(i * sz, (i + 1) * sz), r = R.subarray(i * sz, (i + 1) * sz), nn = N.subarray(i * sz * 4, (i + 1) * sz * 4)
+    a.set(d.a); h.set(d.h); r.set(d.r); nn.set(d.n)
+    cA.push(a); cH.push(h); cR.push(r); cN.push(nn); hasH.push(d.hasH); hasN.push(d.hasN)
   })
-  matLib.names = next; matLib.hasH = hasH; matLib.cpuA = cA; matLib.cpuH = cH; matLib.cpuR = cR
+  matLib.names = next; matLib.hasH = hasH; matLib.cpuA = cA; matLib.cpuH = cH; matLib.cpuR = cR; matLib.cpuN = cN; matLib.hasN = hasN
   matLib.albedo = n ? makeArr(A, n, THREE.RGBAFormat) : null
   matLib.height = n ? makeArr(H, n, THREE.RedFormat) : null
   matLib.rough = n ? makeArr(R, n, THREE.RedFormat) : null
+  matLib.normal = n ? makeArr(N, n, THREE.RGBAFormat) : null
   matLib.version++
 }
 
@@ -207,9 +213,9 @@ export async function loadPack(buf: ArrayBuffer) {
   matLib.mask && matLib.mask.dispose()
   thumbUrls.forEach(u => URL.revokeObjectURL(u)); thumbUrls = urls
   cache.clear()
-  matLib.albedo && matLib.albedo.dispose(); matLib.height && matLib.height.dispose(); matLib.rough && matLib.rough.dispose()
-  matLib.names = []; matLib.hasH = []; matLib.cpuA = []; matLib.cpuH = []; matLib.cpuR = []
-  matLib.albedo = matLib.height = matLib.rough = null
+  matLib.albedo && matLib.albedo.dispose(); matLib.height && matLib.height.dispose(); matLib.rough && matLib.rough.dispose(); matLib.normal && matLib.normal.dispose()
+  matLib.names = []; matLib.hasH = []; matLib.hasN = []; matLib.cpuA = []; matLib.cpuH = []; matLib.cpuR = []; matLib.cpuN = []
+  matLib.albedo = matLib.height = matLib.rough = matLib.normal = null
   matLib.allNames = cat.map(c => c.name)
   matLib.maskNames = maskNames; matLib.cpuM = cM
   matLib.mask = NM ? makeArr(M, NM, THREE.RedFormat) : null

@@ -1,6 +1,6 @@
 // Packs the asset folders into one file the app reads: public/materials.3dmat
 //
-//   assets/mats/<material>_<map>.<ext>   _a albedo   _h height   _r roughness
+//   assets/mats/<material>_<map>.<ext>   _a albedo   _h height   _r roughness   _n normal (OpenGL, +Y up)
 //       prefix = material name (ground1, wall1, ...); a material may have any
 //       subset of maps (missing ones fall back to defaults)
 //   assets/masks/<name>.<ext>            blend masks (mask_dirt_splatter.png -> "dirt_splatter")
@@ -55,8 +55,8 @@ async function maskThumb(file) {
 
 const groups = new Map()
 for (const f of list(matDir)) {
-  const m = /^(.+)_([ahr])\.(png|jpe?g|webp)$/i.exec(f)
-  if (!m) { console.warn('skip (name must be <material>_<a|h|r>.<ext>):', f); continue }
+  const m = /^(.+)_([ahrn])\.(png|jpe?g|webp)$/i.exec(f)
+  if (!m) { console.warn('skip (name must be <material>_<a|h|r|n>.<ext>):', f); continue }
   const name = m[1], kind = m[2].toLowerCase(), ext = m[3].toLowerCase()
   if (!groups.has(name)) groups.set(name, {})
   groups.get(name)[kind] = { file: f, mime: MIME[ext] }
@@ -78,7 +78,7 @@ const put = (buf, t) => { const e = { o: off, l: buf.length, t }; blobs.push(buf
 const materials = []
 for (const [name, maps] of groups) {
   const e = { name }
-  for (const k of ['a', 'h', 'r']) if (maps[k]) e[k] = put(readFileSync(join(matDir, maps[k].file)), maps[k].mime)
+  for (const k of ['a', 'h', 'r', 'n']) if (maps[k]) e[k] = put(readFileSync(join(matDir, maps[k].file)), maps[k].mime)
   const th = await matThumb(maps.a ? join(matDir, maps.a.file) : null)
   if (th) e.th = put(th.buf, th.t)
   materials.push(e)
@@ -100,5 +100,5 @@ head.writeUInt32LE(json.length, 8)
 mkdirSync(dirname(out), { recursive: true })
 writeFileSync(out, Buffer.concat([head, json, ...blobs]))
 console.log(`packed ${materials.length} materials, ${masks.length} masks -> public/materials.3dmat (${(off / 1048576).toFixed(1)} MB)`,
-  '\n  materials:', materials.map(m => m.name + ':' + ['a', 'h', 'r'].filter(k => m[k]).join('') + (m.th ? '+thumb' : '')).join('  '),
+  '\n  materials:', materials.map(m => m.name + ':' + ['a', 'h', 'r', 'n'].filter(k => m[k]).join('') + (m.th ? '+thumb' : '')).join('  '),
   '\n  masks:    ', masks.map(m => m.name + (m.th ? '+thumb' : '')).join('  ') || '(none)')

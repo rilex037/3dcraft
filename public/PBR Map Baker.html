@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PBR Map Baker</title>
+<style>
+:root{--bg:#15171c;--panel:#1d2027;--card:#252932;--line:#343946;--tx:#e8eaf0;--mut:#9097a8;--ac:#6ea8ff;--acx:#0b1220;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:light){:root:not([data-theme="dark"]){--bg:#eef0f4;--panel:#fff;--card:#f4f5f8;--line:#d5d9e2;--tx:#1b1e26;--mut:#5d6575;--ac:#1f6feb;--acx:#fff}}
+:root[data-theme="light"]{--bg:#eef0f4;--panel:#fff;--card:#f4f5f8;--line:#d5d9e2;--tx:#1b1e26;--mut:#5d6575;--ac:#1f6feb;--acx:#fff}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--tx);font:13px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:15px;margin:0 6px 0 0}
+header label{display:flex;align-items:center;gap:6px;color:var(--mut)}
+select,button,.btn{background:var(--card);color:var(--tx);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+button:hover,.btn:hover{border-color:var(--ac)}
+.pri{background:var(--ac);color:var(--acx);border-color:var(--ac);font-weight:600}
+.app{flex:1;display:flex;min-height:0}
+aside{width:390px;max-width:100%;overflow-y:auto;padding:10px;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
+#view{flex:1;position:relative;min-width:0;background:radial-gradient(circle at 50% 40%,#3a4050,#12141a)}
+#view canvas{display:block;touch-action:none;cursor:grab}
+.hint{position:absolute;left:10px;bottom:8px;color:#aab;font-size:11px;pointer-events:none}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px}
+.card.drag{border-color:var(--ac)}
+.hd{display:flex;justify-content:space-between;gap:8px;margin-bottom:8px}
+.hd span{color:var(--mut);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:55%}
+.row{display:flex;gap:10px;align-items:center}
+.th{width:72px;height:72px;border-radius:6px;background:repeating-conic-gradient(#8883 0 25%,#0000 0 50%) 0 0/12px 12px;border:1px solid var(--line);flex:none}
+.btns{display:flex;flex-wrap:wrap;gap:6px}
+.btns input{display:none}
+.ctl{margin-top:8px;display:grid;grid-template-columns:96px 1fr 44px;gap:4px 8px;align-items:center}
+.ctl label{color:var(--mut)}
+.ctl output{text-align:right;font-variant-numeric:tabular-nums}
+.ctl input[type=range]{width:100%;accent-color:var(--ac)}
+.ctl .chk{grid-column:1/-1;display:flex;gap:6px;align-items:center;color:var(--tx)}
+.dis .ctl{opacity:.4;pointer-events:none}
+.note{color:var(--mut);font-size:11px}
+@media (max-width:820px){
+ body{overflow:auto}.app{flex-direction:column-reverse;overflow:visible}
+ aside{width:100%;overflow:visible;border:0}
+ #view{height:55vh;flex:none;position:sticky;top:0;z-index:2}
+}
+</style>
+</head>
+<body>
+<header>
+ <h1>🧱 PBR Map Baker</h1>
+ <label>Shape <select id="geo"><option>Sphere</option><option>Plane</option><option>Cube</option></select></label>
+ <label>Tiling <input id="tile" type="range" min="1" max="8" step="1" value="1"></label>
+ <label>Height depth <input id="hs" type="range" min="0" max="0.4" step="0.005" value="0.06"></label>
+ <label><input id="byp" type="checkbox"> Show originals</label>
+ <label>Output <select id="osz"><option value="0">Original size</option><option value="4096">4096</option><option value="2048">2048</option><option value="1024">1024</option><option value="512">512</option></select></label>
+ <label><input id="dx" type="checkbox"> Export normal as DirectX</label>
+ <button class="pri" id="all">Download all</button>
+ <button id="orm">Download ORM packed</button>
+</header>
+<div class="app">
+ <aside id="panel"></aside>
+ <div id="view"><div class="hint">Drag to rotate · scroll to zoom · double-click to reset · drop files anywhere</div></div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=s=>document.querySelector(s);
+const BASE={inB:0,gamma:1,inW:255,outB:0,outW:255,invert:false,sat:1,strength:1,flipG:false};
+const LV=[['inB','Input black',0,255,1],['gamma','Gamma',.1,3,.01],['inW','Input white',0,255,1],['outB','Output black',0,255,1],['outW','Output white',0,255,1]];
+const DEFS={
+ albedo:{n:'Albedo / Base color',t:'c',x:[['sat','Saturation',0,2,.01]],re:/albedo|diffuse|base.?colo|colou?r|(^|[^a-z])col([^a-z]|$)/i},
+ normal:{n:'Normal',t:'n',lv:0,x:[['strength','Strength',0,3,.01]],re:/normal|nrm|(^|[^a-z])nor([^a-z]|$)/i},
+ rough:{n:'Roughness',t:'g',re:/rough/i},
+ metal:{n:'Metallic',t:'g',re:/metal/i},
+ ao:{n:'Ambient occlusion',t:'g',re:/(^|[^a-z])ao([^a-z]|$)|occlusion/i},
+ height:{n:'Height / Displacement',t:'g',re:/height|disp|bump/i},
+ emis:{n:'Emissive',t:'c',re:/emis/i}
+};
+const S={},inputs={};
+/* ---------- processing ---------- */
+function lut(p){
+ const L=new Uint8ClampedArray(256),r=Math.max(1,p.inW-p.inB);
+ for(let i=0;i<256;i++){let v=p.invert?255-i:i;v=Math.min(1,Math.max(0,(v-p.inB)/r));v=Math.pow(v,1/p.gamma);L[i]=p.outB+v*(p.outW-p.outB)}
+ return L}
+function render(s,max,bypass,W,H,xFlip){
+ let w=W,h=H;
+ if(!w){const k=max?Math.min(1,max/Math.max(s.src.width,s.src.height)):1;w=Math.round(s.src.width*k);h=Math.round(s.src.height*k)}
+ const c=document.createElement('canvas');c.width=w;c.height=h;
+ const x=c.getContext('2d',{willReadFrequently:true});x.imageSmoothingQuality='high';x.drawImage(s.src,0,0,w,h);
+ const im=x.getImageData(0,0,w,h),d=im.data,p=bypass?BASE:s.p,n=d.length;
+ if(s.t==='n'){
+  const st=p.strength,fg=p.flipG!==!!xFlip;
+  for(let i=0;i<n;i+=4){
+   let a=d[i]/127.5-1,b=d[i+1]/127.5-1,z=d[i+2]/127.5-1;
+   a*=st;b*=st;if(fg)b=-b;const l=Math.hypot(a,b,z)||1;
+   d[i]=(a/l*.5+.5)*255;d[i+1]=(b/l*.5+.5)*255;d[i+2]=(z/l*.5+.5)*255;d[i+3]=255}
+ }else{
+  const L=lut(p);
+  if(s.t==='g'){for(let i=0;i<n;i+=4){const v=L[(d[i]+d[i+1]+d[i+2])/3|0];d[i]=d[i+1]=d[i+2]=v;d[i+3]=255}}
+  else{const sat=p.sat;
+   for(let i=0;i<n;i+=4){
+    let r=L[d[i]],g=L[d[i+1]],b=L[d[i+2]];
+    if(sat!==1){const y=.2126*r+.7152*g+.0722*b;r=y+(r-y)*sat;g=y+(g-y)*sat;b=y+(b-y)*sat}
+    d[i]=r;d[i+1]=g;d[i+2]=b}}
+ }
+ x.putImageData(im,0,0);return c}
+/* ---------- three.js preview ---------- */
+const view=$('#view');
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+renderer.outputEncoding=THREE.sRGBEncoding;renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+view.prepend(renderer.domElement);
+const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(35,1,.1,100);let dist=4.4;
+const ec=document.createElement('canvas');ec.width=512;ec.height=256;
+{const g=ec.getContext('2d'),gr=g.createLinearGradient(0,0,0,256);
+ gr.addColorStop(0,'#8fb0dc');gr.addColorStop(.5,'#e6e6e6');gr.addColorStop(.52,'#555');gr.addColorStop(1,'#1c1c1c');
+ g.fillStyle=gr;g.fillRect(0,0,512,256);g.fillStyle='#fff';g.beginPath();g.arc(140,60,26,0,7);g.fill();
+ g.fillStyle='#ffe9c8';g.fillRect(330,50,90,22)}
+const et=new THREE.CanvasTexture(ec);et.mapping=THREE.EquirectangularReflectionMapping;et.encoding=THREE.sRGBEncoding;
+scene.environment=new THREE.PMREMGenerator(renderer).fromEquirectangular(et).texture;
+const dl=new THREE.DirectionalLight(0xffffff,1.6);dl.position.set(3,3,4);scene.add(dl);
+const mat=new THREE.MeshStandardMaterial({color:0xffffff,roughness:1,metalness:0,displacementScale:.06,displacementBias:-.03});
+const mesh=new THREE.Mesh(new THREE.SphereGeometry(1,128,128),mat);scene.add(mesh);
+function setGeo(){
+ const v=$('#geo').value;mesh.geometry.dispose();
+ const g=v==='Sphere'?new THREE.SphereGeometry(1,128,128):v==='Plane'?new THREE.PlaneGeometry(2,2,256,256):new THREE.BoxGeometry(1.5,1.5,1.5,64,64,64);
+ g.setAttribute('uv2',g.attributes.uv);mesh.geometry=g}
+function resize(){const w=view.clientWidth,h=view.clientHeight;renderer.setSize(w,h);cam.aspect=w/h;cam.updateProjectionMatrix()}
+new ResizeObserver(resize).observe(view);
+const cv=renderer.domElement;
+cv.addEventListener('pointermove',e=>{if(e.buttons){mesh.rotation.y+=e.movementX*.01;mesh.rotation.x+=e.movementY*.01}});
+cv.addEventListener('wheel',e=>{e.preventDefault();dist=Math.min(12,Math.max(1.8,dist*(1+e.deltaY*.001)))},{passive:false});
+cv.addEventListener('dblclick',()=>{mesh.rotation.set(0,0,0);dist=4.4});
+(function loop(){requestAnimationFrame(loop);cam.position.set(0,0,dist);renderer.render(scene,cam)})();
+const MAPKEY={albedo:'map',normal:'normalMap',rough:'roughnessMap',metal:'metalnessMap',ao:'aoMap',height:'displacementMap',emis:'emissiveMap'};
+function applyTex(k,c){
+ const s=S[k];if(s.tex)s.tex.dispose();
+ const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.anisotropy=8;
+ t.repeat.set(+$('#tile').value,+$('#tile').value);
+ if(s.t==='c')t.encoding=THREE.sRGBEncoding;
+ s.tex=t;mat[MAPKEY[k]]=t;
+ if(k==='metal')mat.metalness=1;
+ if(k==='emis')mat.emissive.set(0xffffff);
+ mat.needsUpdate=true}
+/* ---------- UI ---------- */
+const panel=$('#panel');
+for(const k in DEFS){
+ const D=DEFS[k];S[k]={t:D.t,p:{...BASE},src:null,name:'',tex:null};inputs[k]={};
+ const el=document.createElement('section');el.className='card dis';el.id='c-'+k;
+ el.innerHTML=`<div class="hd"><b>${D.n}</b><span>no file</span></div>
+ <div class="row"><canvas class="th" width="72" height="72"></canvas><div class="btns">
+ <label class="btn">Upload<input type="file" accept="image/*"></label><button data-a="r">Reset</button><button data-a="d">Download</button></div></div><div class="ctl"></div>`;
+ const ctl=el.querySelector('.ctl');
+ const rows=[...(D.lv===0?[]:LV),...(D.x||[])];
+ for(const [key,lab,mn,mx,stp] of rows){
+  const l=document.createElement('label'),i=document.createElement('input'),o=document.createElement('output');
+  l.textContent=lab;Object.assign(i,{type:'range',min:mn,max:mx,step:stp,value:BASE[key]});o.textContent=BASE[key];
+  i.oninput=()=>{S[k].p[key]=+i.value;o.textContent=i.value;queue(k)};
+  inputs[k][key]=[i,o];ctl.append(l,i,o)}
+ const chk=(key,lab)=>{const l=document.createElement('label');l.className='chk';l.innerHTML=`<input type="checkbox"> ${lab}`;
+  const i=l.firstChild;i.onchange=()=>{S[k].p[key]=i.checked;queue(k)};inputs[k][key]=[i];ctl.append(l)};
+ if(D.t==='n')chk('flipG','Flip green channel (DirectX ↔ OpenGL)');else chk('invert','Invert');
+ panel.append(el);
+ el.querySelector('input[type=file]').onchange=e=>e.target.files[0]&&load(k,e.target.files[0]);
+ el.querySelector('[data-a=r]').onclick=()=>reset(k);
+ el.querySelector('[data-a=d]').onclick=()=>bake(k);
+ el.ondragover=e=>{e.preventDefault();e.stopPropagation();el.classList.add('drag')};
+ el.ondragleave=()=>el.classList.remove('drag');
+ el.ondrop=e=>{e.preventDefault();e.stopPropagation();el.classList.remove('drag');const f=e.dataTransfer.files[0];f&&load(k,f)};
+}
+const nt=document.createElement('p');nt.className='note';
+nt.innerHTML='Everything you see is what gets baked. Preview assumes an OpenGL normal map (Y+). Use the flip toggle if your source is DirectX, and tick “Export normal as DirectX” at the top if your engine (e.g. Unreal) needs that. Roughness/metal/AO export as grayscale; ORM packs AO→R, Roughness→G, Metallic→B.';
+panel.append(nt);
+function reset(k){
+ S[k].p={...BASE};
+ for(const key in inputs[k]){const [i,o]=inputs[k][key];if(i.type==='checkbox')i.checked=false;else{i.value=BASE[key];o.textContent=BASE[key]}}
+ queue(k)}
+const dirty=new Set();
+function queue(k){dirty.add(k);if(dirty.size===1)requestAnimationFrame(()=>{dirty.forEach(update);dirty.clear()})}
+function update(k){
+ const s=S[k];if(!s.src)return;
+ const c=render(s,1024,$('#byp').checked);applyTex(k,c);
+ const t=$('#c-'+k+' .th').getContext('2d');t.clearRect(0,0,72,72);t.drawImage(c,0,0,72,72)}
+async function load(k,f){
+ const img=new Image();img.src=URL.createObjectURL(f);
+ try{await img.decode()}catch(e){alert('Could not read '+f.name);return}
+ const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;
+ c.getContext('2d').drawImage(img,0,0);URL.revokeObjectURL(img.src);
+ const s=S[k];s.src=c;s.name=f.name;
+ const el=$('#c-'+k);el.classList.remove('dis');el.querySelector('.hd span').textContent=`${f.name} · ${c.width}×${c.height}`;
+ update(k)}
+addEventListener('dragover',e=>e.preventDefault());
+addEventListener('drop',e=>{e.preventDefault();
+ for(const f of e.dataTransfer.files){const k=Object.keys(DEFS).find(k=>DEFS[k].re.test(f.name));if(k)load(k,f)}});
+$('#geo').onchange=setGeo;
+$('#byp').onchange=()=>Object.keys(S).forEach(update);
+$('#tile').oninput=e=>{for(const k in S)if(S[k].tex)S[k].tex.repeat.set(+e.target.value,+e.target.value)};
+$('#hs').oninput=e=>{mat.displacementScale=+e.target.value;mat.displacementBias=-e.target.value/2};
+/* ---------- export ---------- */
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function save(c,name){return new Promise(res=>c.toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),4000);res()},'image/png'))}
+const outMax=()=>+$('#osz').value;
+async function bake(k){
+ const s=S[k];if(!s.src){alert('Upload a '+DEFS[k].n+' map first');return}
+ const c=render(s,outMax(),false,0,0,k==='normal'&&$('#dx').checked);
+ await save(c,s.name.replace(/\.[^.]+$/,'')+'_baked.png')}
+$('#all').onclick=async()=>{for(const k in S)if(S[k].src){await bake(k);await sleep(300)}};
+$('#orm').onclick=async()=>{
+ const ks=['ao','rough','metal'],ref=ks.map(k=>S[k]).find(s=>s.src);
+ if(!ref){alert('Upload at least one of AO, Roughness or Metallic first');return}
+ const m=outMax(),k=m?Math.min(1,m/Math.max(ref.src.width,ref.src.height)):1;
+ const w=Math.round(ref.src.width*k),h=Math.round(ref.src.height*k);
+ const ch=ks.map((key,i)=>S[key].src?render(S[key],0,false,w,h).getContext('2d').getImageData(0,0,w,h).data:null);
+ const c=document.createElement('canvas');c.width=w;c.height=h;const x=c.getContext('2d'),im=x.createImageData(w,h),d=im.data;
+ const def=[255,255,0];
+ for(let i=0;i<d.length;i+=4){for(let j=0;j<3;j++)d[i+j]=ch[j]?ch[j][i]:def[j];d[i+3]=255}
+ x.putImageData(im,0,0);await save(c,'ORM_packed.png')};
+setGeo();resize();
+</script>
+</body>
+</html>
