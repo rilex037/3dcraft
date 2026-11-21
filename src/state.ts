@@ -98,7 +98,7 @@ export interface AppState {
 
   // poly toolkit (selected poly object)
   polyVisible: boolean
-  poly: { face: number | null; faceCount: number; tess: number; uvTile: string; dispScale: string; rough: string; scale: string; editing: boolean; paint: boolean; mat: string; mask: string; brush: number }
+  poly: { face: number | null; faceCount: number; tess: number; uvTile: string; dispScale: string; rough: string; bump: string; crease: string; scale: string; editing: boolean; mode: 'object' | 'vertex' | 'edge' | 'face'; loopCut: boolean; vertCount: number; edgeCount: number; paint: boolean; mat: string; mask: string; brush: number }
   /** material library names (from materials.3dmat) + 64px thumbnail URLs (same order, '' = none) */
   mats: string[]
   matThumbs: string[]
@@ -157,7 +157,7 @@ export const store = reactive<AppState>({
   tboxVisible: false,
   trsVisible: true,
   trzVisible: true,
-  tu: '100',
+  tu: '1',
   tlock: true,
   tf: { p: ['0', '0', '0'], r: ['0', '0', '0'], s: ['1', '1', '1'], z: ['0', '0', '0'], isLight: false },
   tfRev: 0,
@@ -174,7 +174,7 @@ export const store = reactive<AppState>({
   coords: { gx: '0', gy: '0', gz: '0', hasG: false, sx: '0', sy: '0', sz: '0', hasS: false },
 
   polyVisible: false,
-  poly: { face: null, faceCount: 0, tess: 1, uvTile: '1', dispScale: '0.03', rough: '0.8', scale: '0', editing: false, paint: false, mat: '', mask: '', brush: 120 },
+  poly: { face: null, faceCount: 0, tess: 1, uvTile: '1', dispScale: '0.03', rough: '0.8', bump: '1', crease: '40', scale: '0', editing: false, mode: 'object', loopCut: false, vertCount: 0, edgeCount: 0, paint: false, mat: '', mask: '', brush: 120 },
   mats: [],
   matThumbs: [],
   masks: [],

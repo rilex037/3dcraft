@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { watch } from 'vue'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
 import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js'
@@ -13,7 +14,7 @@ import { BoneEditor } from './boneEditor'
 import * as polyKit from './polyKit'
 import { bakeLight, clearBake, bakeCfg } from './bake'
 import { saveProject, loadProject, exportGLB } from './projectIO'
-import { loadPack, loadDefaultPack } from './matLib'
+import { loadPack, loadDefaultPack, ensureMats, missingMats } from './matLib'
 
 /**
  * The three.js engine. Owns the renderer, scene graph, gizmos, picking,
@@ -119,6 +120,8 @@ export class SceneEngine {
     this.initEnv()
     this.initEvents()
     this.flyInit()
+    watch(() => store.poly.mat, () => this.ensureUsedMats())
+    watch(() => store.poly.paint, v => { if (v) { this.cancelLoopCut(); if (this.faceEdit && store.poly.mode === 'object') this.exitFaceEdit() } })
     loadDefaultPack().then(() => this.refreshMats()).catch(err => setStatus('Materials: ' + err.message))
     this.bindTransformControls()
     this.boneEditor = new BoneEditor(this)
@@ -148,6 +151,7 @@ export class SceneEngine {
       this.updCoords()
       this.flyStep()
       this.controls.update()
+      if (!this.camMode) this.objs.forEach((r: any) => { if (r.userData.poly) { polyKit.autoLod(r, this.camera); const hl = r.userData.polyHighlight; if (hl) hl.visible = !!hl.userData.want && !store.poly.paint } })
       if (this.camMode) { this.dofStep(); this.composer.render() } else this.renderer.render(this.scene, this.camera)
     }
     loop()
@@ -251,26 +255,50 @@ export class SceneEngine {
       const r: any = hit && hit.object
       const root = r && r.userData.root
       const cur: any = this.lastAim
-      if (cur && cur !== root && cur.userData.poly) { cur.userData.polyAim = null; polyKit.updateHighlight(cur) }
+      if (cur && cur !== root) { this.clearAim(cur) }
       this.lastAim = root
       if (root && root.userData.poly && root.userData.polyData.faces.length) {
         const fi = polyKit.triToFace(root, hit!.faceIndex)
-        if (fi !== root.userData.polyAim) { root.userData.polyAim = fi; polyKit.updateHighlight(root) }
+        if (fi == null) return
+        const u = root.userData, mode = store.poly.mode
+        if (this.loopCut && root === this.sel) {
+          const lc = polyKit.loopCutAt(root, fi, this.faceMesh(root).worldToLocal(hit!.point.clone()))
+          const same = lc && this.loopHit && lc.axis === this.loopHit.axis && lc.k === this.loopHit.k
+          if (!same) { this.loopHit = lc; u.polyCut = lc ? polyKit.loopCutLine(root, lc.axis, lc.k) : null; polyKit.updateHighlight(root) }
+          return
+        }
+        if (mode === 'vertex' || mode === 'edge') {
+          const c = polyKit.pickComponent(root, mode, fi, this.faceMesh(root).worldToLocal(hit!.point.clone()))
+          const id = c ? c.id : null
+          if (id !== u.polyAimId) {
+            u.polyAimId = id; u.polyAimFor = u.polyData.keys
+            u.polyAimV = c && c.v != null ? c.v : null; u.polyAimE = c && c.e ? c.e : null
+            polyKit.updateHighlight(root)
+          }
+        } else if (fi !== u.polyAim) { u.polyAim = fi; polyKit.updateHighlight(root) }
       }
     })
 
     this.cv.addEventListener('pointerleave', () => {
       const cur: any = this.lastAim
-      if (cur && cur.userData.poly) { cur.userData.polyAim = null; polyKit.updateHighlight(cur) }
+      if (cur && cur.userData.poly) { this.clearAim(cur); if (this.loopCut) this.loopHit = null }
       this.lastAim = null
       store.coords.hasG = false
     })
     this.cv.addEventListener('pointerdown', e => { this.dn = [e.clientX, e.clientY]; this.gz = this.tc.axis != null }, true)
 
+    // loop cut: LMB confirms the previewed cut (nothing else may react to this click)
+    this.cv.addEventListener('pointerdown', e => {
+      if (!this.loopCut || e.button !== 0 || e.altKey || this.gz) return
+      e.stopImmediatePropagation()
+      this.dn = null
+      this.applyLoopCut()
+    }, true)
+
     // material brush (screen space): LMB paints (Ctrl+LMB erases). The brush is a screen-sized stamp
     // dropped anywhere under the cursor and baked into the block mesh's paint layer.
     this.cv.addEventListener('pointerdown', e => {
-      if (e.button !== 0 || e.altKey || e.shiftKey || this.gz || this.camMode || this.faceEdit || !store.poly.paint) return
+      if (e.button !== 0 || e.altKey || e.shiftKey || this.gz || this.camMode || this.faceEdit || !store.poly.paint || this.loopCut) return
       if (this.boneEditor.active) return
       const r: any = this.sel
       if (!r || !r.userData.poly) return
@@ -308,28 +336,49 @@ export class SceneEngine {
 
     // face selection: RMB picks (replaces), Shift+RMB toggles, drag with RMB held sweeps more faces
     this.cv.addEventListener('pointerdown', e => {
-      if (e.button !== 2 || e.altKey || this.gz || this.camMode || this.boneEditor.active) return
+      const comp = store.poly.mode !== 'object' && e.button === 0 && !store.poly.paint
+      if ((e.button !== 2 && !comp) || e.altKey || this.gz || this.camMode || this.boneEditor.active || this.loopCut) return
       const r: any = this.sel
       if (!r || !r.userData.poly) return
       const h = this.hit(e)
       if (!h || h.object.userData.root !== r) return
       const fi = polyKit.triToFace(r, h.faceIndex)
       if (fi == null) return
-      const had = polyKit.getFaceSel(r).includes(fi)
-      this.rstroke = { r, mode: e.shiftKey && had ? 'remove' : 'add', acted: true }
+      const mode = store.poly.mode
+      const c = polyKit.pickComponent(r, mode, fi, this.faceMesh(r).worldToLocal(h.point.clone()))
+      if (!c) return
+      // double-click a component: select its whole loop (Shift = add to the selection)
+      const now = performance.now(), lk = this.lastCk
+      this.lastCk = { id: c.id, t: now, x: e.clientX, y: e.clientY }
+      if (mode !== 'object' && e.button === 0 && lk && lk.id === c.id && now - lk.t < 400 && Math.hypot(e.clientX - lk.x, e.clientY - lk.y) < 6) {
+        const cur = polyKit.getCompKeys(r, mode)
+        const loop = polyKit.loopSelect(r, mode, fi, this.faceMesh(r).worldToLocal(h.point.clone()), cur.filter(k => k !== c.id).pop() || null)
+        polyKit.setCompKeys(r, mode, e.shiftKey ? cur.concat(loop) : loop)
+        r.userData.polyAimId = null; r.userData.polyAimV = null; r.userData.polyAimE = null; r.userData.polyAim = null
+        r.userData.polyScaleSnap = null
+        polyKit.updateHighlight(r); this.syncPoly()
+        if (this.tool !== 'select') this.attachComp()
+        this.dn = null; this.lastCk = null
+        return
+      }
+      const had = polyKit.getCompKeys(r, mode === 'object' ? 'face' : mode).includes(c.id)
+      this.rstroke = { r, mode: e.shiftKey && had ? 'remove' : 'add', acted: true, btn: e.button === 2 ? 2 : 1 }
       this.dn = null
       try { this.cv.setPointerCapture(e.pointerId) } catch (_) {}
-      this.faceSelAt(r, fi, this.rstroke.mode, !e.shiftKey)
+      this.compSelect(r, c.id, this.rstroke.mode, !e.shiftKey)
     }, true)
     this.cv.addEventListener('pointermove', e => {
       const s = this.rstroke
-      if (!s || !(e.buttons & 2)) return
+      if (!s || !(e.buttons & s.btn)) return
       const h = this.hit(e)
       if (!h || h.object.userData.root !== s.r) return
       const fi = polyKit.triToFace(s.r, h.faceIndex)
       if (fi == null) return
-      const has = polyKit.getFaceSel(s.r).includes(fi)
-      if ((s.mode === 'add') !== has) this.faceSelAt(s.r, fi, s.mode, false)
+      const mode = store.poly.mode
+      const c = polyKit.pickComponent(s.r, mode, fi, this.faceMesh(s.r).worldToLocal(h.point.clone()))
+      if (!c) return
+      const has = polyKit.getCompKeys(s.r, mode === 'object' ? 'face' : mode).includes(c.id)
+      if ((s.mode === 'add') !== has) this.compSelect(s.r, c.id, s.mode, false)
     })
     const rEnd = () => { if (!this.rstroke) return; this.rstroke = null; this.commit() }
     addEventListener('pointerup', rEnd)
@@ -339,7 +388,7 @@ export class SceneEngine {
     // add / carve fires on PRESS and keeps firing while the button is held:
     // dragging fills along the plane of the face the stroke started on
     this.cv.addEventListener('pointerdown', e => {
-      if (e.button !== 0 || e.altKey || e.shiftKey || this.gz || this.camMode || this.faceEdit || store.poly.paint) return
+      if (e.button !== 0 || e.altKey || e.shiftKey || this.gz || this.camMode || this.faceEdit || store.poly.paint || store.poly.mode !== 'object' || this.loopCut) return
       if (this.boneEditor.active) return
       const r: any = this.sel
       if (!r || !r.userData.poly) return
@@ -483,14 +532,24 @@ export class SceneEngine {
     }
     const k = e.key.toLowerCase()
     if (this.camMode) { if (k === 'escape') this.toggleCam(); return }
-    if (k === 'q') { if (this.faceEdit) this.exitFaceEdit(); this.setTool('select') }
+    if (k === 'f8' || k === 'f9' || k === 'f10' || k === 'f11') {
+      e.preventDefault()
+      if (!this.sel || !this.sel.userData.poly) return
+      if (k === 'f9') this.setPolyMode('vertex')
+      else if (k === 'f10') this.setPolyMode('edge')
+      else if (k === 'f11') this.setPolyMode('face')
+      else this.setPolyMode(store.poly.mode === 'object' ? this.lastComp : 'object')
+      return
+    }
+    if (k === 'q') { if (this.faceEdit && store.poly.mode === 'object') this.exitFaceEdit(); this.setTool('select') }
     else if (k === 'w') this.setTool('translate')
     else if (k === 'e') this.setTool('rotate')
     else if (k === 'r') this.setTool('scale')
     else if (k === 'f') { if (!this.frameFace()) this.frame(this.sel) }
     else if (k === 'delete' || k === 'backspace') this.deleteSelection()
     else if (k === 'h') this.hideSelection()
-    else if (k === 'escape') this.select(null)
+    else if (k === 'l' && this.sel && this.sel.userData.poly) this.polyLoopCut()
+    else if (k === 'escape') { if (this.loopCut) this.cancelLoopCut(); else this.select(null) }
   }
 
   // ---------- helpers exposed to modules ----------
@@ -504,6 +563,7 @@ export class SceneEngine {
 
   att() {
     if (!this.sel || this.tool === 'select') return
+    if (this.sel.userData.poly && store.poly.mode !== 'object') { this.attachComp(); return }
     if (this.faceEdit) { this.placeFacePivot(); this.tc.attach(this.facePivot); return }
     this.tc.attach(this.tool === 'scale' && this.multi.length < 2 ? this.sel : this.pivot)
   }
@@ -583,6 +643,7 @@ export class SceneEngine {
 
   private selectPrimary(r: any) {
     if (this.faceEdit) { this.faceEdit = false; store.poly.editing = false }
+    if (this.loopCut) this.cancelLoopCut()
     const prevPoly = this.sel && this.sel.userData && this.sel.userData.poly ? this.sel : null
     this.sel = r
     store.tboxVisible = !!r
@@ -1091,7 +1152,7 @@ export class SceneEngine {
 
   setTool(m: Tool) {
     this.tool = m
-    if (m === 'select') { this.tc.enabled = false; this.tc.visible = false }
+    if (m === 'select') { this.tc.enabled = false; this.tc.visible = false; if (this.faceEdit && store.poly.mode !== 'object') { this.faceEdit = false; store.poly.editing = false } }
     else { this.tc.enabled = true; this.tc.visible = !!this.sel; this.tc.setMode(m); this.tc.setSpace(m === 'scale' ? 'local' : 'world'); this.att() }
     // bone handles own the pointer while posing — keep the gizmo out of the way
     if (this.boneEditor && this.boneEditor.active) { this.tc.enabled = false; this.tc.visible = false }
@@ -1108,16 +1169,45 @@ export class SceneEngine {
 
   // ---------- poly toolkit ----------
 
+  /** Materials referenced by any block mesh (paint, palette) + the selected brush material. */
+  private usedMatNames(): Set<string> {
+    const out = new Set<string>()
+    if (store.poly.mat) out.add(store.poly.mat)
+    this.objs.forEach(o => {
+      const u = o.userData
+      if (!u.poly) return
+      if (u.paint) for (const n of u.paint.values()) if (n) out.add(n)
+      if (u.palette) for (const n of u.palette) if (n) out.add(n)
+    })
+    return out
+  }
+
+  private matBusy = false
+  /** Materials are decoded on demand (see matLib): load whatever the scene/brush needs, then rebuild. */
+  ensureUsedMats() {
+    if (this.matBusy) return
+    const used = this.usedMatNames()
+    if (!missingMats(used).length) return
+    this.matBusy = true
+    ensureMats([...used]).then(ch => { this.matBusy = false; if (ch) this.refreshMats(); else this.ensureUsedMats() })
+      .catch(err => { this.matBusy = false; setStatus('Material load failed: ' + err.message) })
+  }
+
   syncPoly() {
+    this.ensureUsedMats()
     const r = this.sel, u = r && r.userData
     store.polyVisible = !!u && !!u.poly
     if (!store.polyVisible) return
     store.poly.face = u.polyFace ?? null
     store.poly.faceCount = polyKit.getFaceSel(r).length
+    store.poly.vertCount = polyKit.getCompKeys(r, 'vertex').length
+    store.poly.edgeCount = polyKit.getCompKeys(r, 'edge').length
     store.poly.tess = u.tess
     store.poly.uvTile = String(u.uvTile)
     store.poly.dispScale = String(u.dispScale)
     store.poly.rough = String(u.rough ?? 0.8)
+    store.poly.bump = String(u.bump ?? 1)
+    store.poly.crease = String(u.crease ?? 40)
     store.poly.scale = String(u.polyScaleS || 0)
     this.sh = 0 // poly edits change tri counts without changing the object set
     polyKit.setUniform(r, 'uScaleAvg', (Math.abs(r.scale.x) + Math.abs(r.scale.y) + Math.abs(r.scale.z)) / 3 || 1)
@@ -1152,14 +1242,109 @@ export class SceneEngine {
   private placeFacePivot() {
     const r = this.sel
     if (!r || !r.userData.poly) return
-    const cs = polyKit.getFaceSel(r).map(fi => this.faceCenterWorld(r, fi)).filter(Boolean) as THREE.Vector3[]
-    if (!cs.length) return
-    const c = new THREE.Vector3()
-    cs.forEach(v => c.add(v))
-    this.facePivot.position.copy(c.divideScalar(cs.length))
+    const vs = polyKit.selectedVerts(r, store.poly.mode)
+    if (!vs.length) return
+    const pd = r.userData.polyData, mesh = this.faceMesh(r), box = new THREE.Box3()
+    r.updateMatrixWorld(true)
+    vs.forEach(vi => box.expandByPoint(mesh.localToWorld(pd.verts[vi].clone())))
+    box.getCenter(this.facePivot.position)
     this.facePivot.quaternion.identity()
     this.facePivot.scale.set(1, 1, 1)
     this.facePivot.updateMatrixWorld(true)
+  }
+
+  /** Component modes: the gizmo follows the vertex / edge / face selection (and hides when it is empty). */
+  private attachComp() {
+    const r = this.sel
+    if (!r || !r.userData.poly) return
+    if (polyKit.selectedVerts(r, store.poly.mode).length && this.tool !== 'select') {
+      this.faceEdit = true; store.poly.editing = true
+      this.placeFacePivot(); this.tc.attach(this.facePivot); this.tc.visible = true
+    } else {
+      this.faceEdit = false; store.poly.editing = false
+      this.tc.detach()
+    }
+  }
+
+  lastComp: 'vertex' | 'edge' | 'face' = 'face'
+  private lastCk: { id: string; t: number; x: number; y: number } | null = null
+  loopCut = false
+  private loopHit: { axis: number; k: number } | null = null
+
+  clearAim(r: any) {
+    const u = r.userData
+    if (!u.poly) return
+    u.polyAim = null; u.polyAimId = null; u.polyAimV = null; u.polyAimE = null
+    polyKit.updateHighlight(r)
+  }
+
+  /** Object / Vertex / Edge / Face (Maya: F8 toggles object↔component, F9 vertex, F10 edge, F11 face). */
+  setPolyMode(m: 'object' | 'vertex' | 'edge' | 'face') {
+    const r = this.sel
+    if (!r || !r.userData.poly) return
+    const from = store.poly.mode
+    if (from === m) return
+    this.cancelLoopCut()
+    if (this.faceEdit && from === 'object') { this.faceEdit = false; store.poly.editing = false }
+    polyKit.convertSel(r, from, m)
+    store.poly.mode = m
+    if (m !== 'object') store.poly.paint = false
+    if (m !== 'object') this.lastComp = m
+    this.objs.forEach(o => { if (o.userData.poly) { o.userData.polyAim = null; o.userData.polyAimV = null; o.userData.polyAimE = null; o.userData.polyAimId = null; polyKit.updateHighlight(o) } })
+    this.syncPoly()
+    this.tc.detach()
+    if (this.tool !== 'select') this.att()
+    setStatus(m === 'object' ? 'Object mode' : m[0].toUpperCase() + m.slice(1) + ' mode — click to select, Shift add/remove, drag to sweep · W/E/R transform')
+  }
+
+  /** Click / sweep selection of one vertex, edge or face (by id). */
+  private compSelect(r: any, id: string, how: 'add' | 'remove', replace: boolean) {
+    const mode = store.poly.mode
+    if (mode === 'object' || mode === 'face') {
+      const fi = polyKit.faceOfKey(r, id)
+      if (fi != null) this.faceSelAt(r, fi, how, replace)
+      return
+    }
+    let ks = replace ? [] : polyKit.getCompKeys(r, mode)
+    if (how === 'add') { if (!ks.includes(id)) ks.push(id) } else ks = ks.filter(k => k !== id)
+    polyKit.setCompKeys(r, mode, ks)
+    r.userData.polyAimId = null; r.userData.polyAimV = null; r.userData.polyAimE = null
+    polyKit.updateHighlight(r)
+    this.syncPoly()
+    if (this.tool !== 'select') this.attachComp()
+  }
+
+  // ---------- loop cut ----------
+
+  polyLoopCut() {
+    const r = this.sel
+    if (!r || !r.userData.poly) return
+    if (this.loopCut) { this.cancelLoopCut(); return }
+    this.loopCut = true; this.loopHit = null
+    store.poly.loopCut = true
+    store.poly.paint = false // editing and painting never run together
+    this.tc.detach(); this.faceEdit = false; store.poly.editing = false
+    setStatus('Loop cut: move over an edge to preview the cut, click to apply · Esc cancels')
+  }
+
+  cancelLoopCut() {
+    if (!this.loopCut) return
+    this.loopCut = false; this.loopHit = null
+    store.poly.loopCut = false
+    this.objs.forEach(o => { if (o.userData.poly) { o.userData.polyCut = null; polyKit.updateHighlight(o) } })
+    if (this.sel && this.tool !== 'select') this.att()
+  }
+
+  private applyLoopCut() {
+    const r = this.sel, lc = this.loopHit
+    if (!r || !r.userData.poly || !lc) return
+    if (!polyKit.loopCut(r, lc.axis, lc.k)) { setStatus('Nothing to cut here'); return }
+    r.userData.polyScaleSnap = null; r.userData.polyAim = null
+    this.loopCut = false; this.loopHit = null
+    store.poly.loopCut = false
+    polyKit.rebuild(r); polyKit.updateHighlight(r); this.syncPoly(); this.commit()
+    if (this.tool !== 'select') this.att()
+    setStatus('Loop cut applied')
   }
 
   /** Add / remove one face in the selection (replace = start a new selection with it). */
@@ -1173,6 +1358,7 @@ export class SceneEngine {
     if (a.length === 1) this.polySnapScale(r); else r.userData.polyScaleSnap = null
     polyKit.updateHighlight(r)
     this.syncPoly()
+    if (store.poly.mode !== 'object') { if (this.tool !== 'select') this.attachComp(); return }
     if (this.faceEdit) { a.length ? this.placeFacePivot() : this.exitFaceEdit() }
   }
 
@@ -1188,17 +1374,6 @@ export class SceneEngine {
     polyKit.rebuild(r); polyKit.updateHighlight(r); this.syncPoly(); this.commit()
   }
 
-  polyFaceEdit() {
-    const r = this.sel
-    if (!r || !r.userData.poly) return
-    if (this.faceEdit) { this.exitFaceEdit(); return }
-    if (!polyKit.getFaceSel(r).length) { setStatus('Select a face first (right-click one)'); return }
-    this.faceEdit = true
-    store.poly.editing = true
-    this.setTool(this.tool === 'select' ? 'translate' : this.tool)
-    setStatus('Face edit: W move · E rotate · R scale · Q exit')
-  }
-
   exitFaceEdit() {
     if (!this.faceEdit) return
     this.faceEdit = false
@@ -1210,8 +1385,7 @@ export class SceneEngine {
   private faceDragStart() {
     const r = this.sel
     const pd = r.userData.polyData
-    const set = new Set<number>()
-    polyKit.getFaceSel(r).forEach(fi => pd.faces[fi] && pd.faces[fi].forEach((vi: number) => set.add(vi)))
+    const set = new Set<number>(polyKit.selectedVerts(r, store.poly.mode))
     this.facePivot.updateMatrixWorld(true)
     this.fe = {
       inv: this.facePivot.matrixWorld.clone().invert(),
@@ -1242,6 +1416,7 @@ export class SceneEngine {
     if (!r || !fe) return
     r.userData.polyAim = null
     polyKit.rebuild(r); polyKit.updateHighlight(r); this.syncPoly(); this.commit()
+    if (store.poly.mode !== 'object') { this.attachComp(); return }
     if (!polyKit.getFaceSel(r).length) { this.exitFaceEdit(); return }
     this.placeFacePivot()
   }
@@ -1300,11 +1475,11 @@ export class SceneEngine {
     return order[(['down', 'right', 'up', 'left'].indexOf(dir) + best) % 4]
   }
 
-  polyOp(op: 'flattenAll' | 'push' | 'scaleUp' | 'scaleDown' | 'collapseCenter' | 'collapseUp' | 'collapseDown' | 'collapseLeft' | 'collapseRight') {
+  polyOp(op: 'push' | 'scaleUp' | 'scaleDown' | 'collapseCenter' | 'collapseUp' | 'collapseDown' | 'collapseLeft' | 'collapseRight') {
     const r = this.sel
     if (!r || !r.userData.poly) return
     const sel = polyKit.getFaceSel(r)
-    if (!sel.length && op !== 'flattenAll') { setStatus('Select a face first (right-click one)'); return }
+    if (!sel.length) { setStatus('Select a face first (right-click one)'); return }
     const keys = sel.map(fi => polyKit.faceKey(r, fi)!)
     let nextKeys: string[] = keys
     if (op === 'push') {
@@ -1315,7 +1490,6 @@ export class SceneEngine {
       })
       if (!nextKeys.length) setStatus('Edit rejected — it would break the mesh')
     }
-    if (op === 'flattenAll') polyKit.flatten(r, null)
     if (op === 'scaleUp') sel.forEach(fi => polyKit.scaleFace(r, fi, 1.2))
     if (op === 'scaleDown') sel.forEach(fi => polyKit.scaleFace(r, fi, 1 / 1.2))
     if (op.startsWith('collapse')) {
@@ -1326,6 +1500,7 @@ export class SceneEngine {
     polyKit.rebuild(r)
     polyKit.setFaceSel(r, polyKit.facesFromKeys(r, nextKeys))
     polyKit.updateHighlight(r); this.syncPoly(); this.commit()
+    if (store.poly.mode !== 'object') { if (this.tool !== 'select') this.attachComp(); return }
     if (this.faceEdit) { polyKit.getFaceSel(r).length ? this.placeFacePivot() : this.exitFaceEdit() }
   }
 
@@ -1338,14 +1513,16 @@ export class SceneEngine {
   }
 
   /** Face-scale slider: 1 step = 0.2, snapped, reversible (slide back to 0). */
-  polySet(field: 'tess' | 'uvTile' | 'dispScale' | 'rough', v: number) {
+  polySet(field: 'tess' | 'uvTile' | 'dispScale' | 'rough' | 'bump' | 'crease', v: number) {
     const r = this.sel
     if (!r || !r.userData.poly) return
     r.userData[field] = v
-    if (field === 'tess') polyKit.rebuild(r)
+    if (field === 'tess') { if (!polyKit.autoLod(r, this.camera, true)) polyKit.rebuild(r) } // density changed: re-decide the view level right away
     if (field === 'uvTile') polyKit.setUniform(r, 'uTile', v)
     if (field === 'dispScale') polyKit.setUniform(r, 'uDispScale', v)
     if (field === 'rough') { r.userData.rough = v; this.applyAll() }
+    if (field === 'bump') polyKit.setUniform(r, 'uBump', v)
+    if (field === 'crease') polyKit.rebuild(r)
     polyKit.updateHighlight(r); this.syncPoly(); this.commit()
   }
 

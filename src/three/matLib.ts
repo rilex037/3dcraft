@@ -15,7 +15,10 @@ export const RES = 1024
 const GRAY = [154, 160, 166]
 
 export const matLib = {
+  /** resident materials = texture-array layers */
   names: [] as string[],
+  /** every material in the pack (only resident ones have a layer) */
+  allNames: [] as string[],
   hasH: [] as boolean[],
   /** CPU copies (row 0 = texture t=0) for baking */
   cpuA: [] as Uint8Array[],   // RGBA
@@ -30,6 +33,7 @@ export const matLib = {
   mask: null as THREE.DataTexture2DArray | null,
   version: 0,
   get count() { return this.names.length },
+  has(name: string) { return this.names.includes(name) },
   get maskCount() { return this.maskNames.length },
   index(name: string | null | undefined) { return name == null ? -1 : this.names.indexOf(name) },
   maskIndex(name: string | null | undefined) { return name == null ? -1 : this.maskNames.indexOf(name) },
@@ -102,36 +106,96 @@ function makeArr(data: Uint8Array, n: number, format: any): THREE.DataTexture2DA
 
 let thumbUrls: string[] = []
 
+// ---- lazy material residency -------------------------------------------------
+// The pack can hold thousands of materials (≈6 MB of decoded maps each), so only the
+// ones actually in use are decoded and uploaded to the texture arrays ("resident").
+// `matLib.names` = the resident materials (= array layers); `matLib.allNames` = the catalogue.
+export const RESIDENT_CAP = 48
+interface CatEntry { name: string; m: any }
+let cat: CatEntry[] = []
+let catIdx = new Map<string, number>()
+let packBuf: ArrayBuffer | null = null
+let packBase = 0
+interface Decoded { a: Uint8Array; h: Uint8Array; r: Uint8Array; hasH: boolean }
+const cache = new Map<string, Decoded>()
+let chain: Promise<any> = Promise.resolve()
+
+const blobOf = (e: any) => new Blob([new Uint8Array(packBuf!, packBase + e.o, e.l) as any], { type: e.t })
+
+async function decodeMat(name: string): Promise<Decoded> {
+  const m = cat[catIdx.get(name)!].m
+  const sz = RES * RES
+  const a = new Uint8Array(sz * 4), h = new Uint8Array(sz), r = new Uint8Array(sz)
+  let apix: Uint8ClampedArray | null = null
+  if (m.a) { apix = await decode(blobOf(m.a)); flipRows(apix, a, 4, 4, 0) }
+  else for (let p = 0; p < sz; p++) { a[p * 4] = GRAY[0]; a[p * 4 + 1] = GRAY[1]; a[p * 4 + 2] = GRAY[2]; a[p * 4 + 3] = 255 }
+  if (m.h) flipRows(await decode(blobOf(m.h)), h, 1, 4, 0); else h.fill(128)
+  if (m.r) flipRows(await decode(blobOf(m.r)), r, 1, 4, 1); else r.fill(255)
+  const i = catIdx.get(name)!
+  if (!m.th && apix && !store.matThumbs[i]) { const u = await thumbFromPixels(apix); thumbUrls.push(u); store.matThumbs[i] = u }
+  return { a, h, r, hasH: !!m.h }
+}
+
+function rebuildArrays(next: string[]) {
+  const n = next.length, sz = RES * RES
+  matLib.albedo && matLib.albedo.dispose(); matLib.height && matLib.height.dispose(); matLib.rough && matLib.rough.dispose()
+  const A = new Uint8Array(n * sz * 4), H = new Uint8Array(n * sz), R = new Uint8Array(n * sz)
+  const cA: Uint8Array[] = [], cH: Uint8Array[] = [], cR: Uint8Array[] = [], hasH: boolean[] = []
+  next.forEach((nm, i) => {
+    const d = cache.get(nm)!
+    const a = A.subarray(i * sz * 4, (i + 1) * sz * 4), h = H.subarray(i * sz, (i + 1) * sz), r = R.subarray(i * sz, (i + 1) * sz)
+    a.set(d.a); h.set(d.h); r.set(d.r)
+    cA.push(a); cH.push(h); cR.push(r); hasH.push(d.hasH)
+  })
+  matLib.names = next; matLib.hasH = hasH; matLib.cpuA = cA; matLib.cpuH = cH; matLib.cpuR = cR
+  matLib.albedo = n ? makeArr(A, n, THREE.RGBAFormat) : null
+  matLib.height = n ? makeArr(H, n, THREE.RedFormat) : null
+  matLib.rough = n ? makeArr(R, n, THREE.RedFormat) : null
+  matLib.version++
+}
+
+/** Names from `want` that are in the catalogue but not resident yet. */
+export function missingMats(want: Iterable<string>): string[] {
+  const out: string[] = []
+  for (const n of want) if (n && catIdx.has(n) && !matLib.names.includes(n)) out.push(n)
+  return out
+}
+
+/**
+ * Make sure `want` is resident (decode + upload). Over RESIDENT_CAP, resident materials that
+ * are not in `want` are dropped. Resolves true when the arrays changed (callers must rebuild).
+ */
+export function ensureMats(want: string[]): Promise<boolean> {
+  const run = async () => {
+    const wantSet = new Set(want.filter(n => catIdx.has(n)))
+    const missing = [...wantSet].filter(n => !matLib.names.includes(n))
+    if (!missing.length) return false
+    for (const n of missing) if (!cache.has(n)) cache.set(n, await decodeMat(n))
+    const next = matLib.names.concat(missing)
+    const drop = next.filter(n => !wantSet.has(n))
+    while (next.length > RESIDENT_CAP && drop.length) { const d = drop.shift()!; next.splice(next.indexOf(d), 1); cache.delete(d) }
+    rebuildArrays(next)
+    return true
+  }
+  const p = chain.then(run, run)
+  chain = p.catch(() => {})
+  return p
+}
+
 export async function loadPack(buf: ArrayBuffer) {
   const dv = new DataView(buf)
   if (new TextDecoder().decode(new Uint8Array(buf, 0, 4)) !== '3DMT') throw new Error('not a .3dmat file')
   const jl = dv.getUint32(8, true)
   const J = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 12, jl)))
-  const base = 12 + jl
-  const N = J.materials.length
+  packBuf = buf; packBase = 12 + jl
   const NM = (J.masks || []).length
   const sz = RES * RES
-  const A = new Uint8Array(N * sz * 4), H = new Uint8Array(N * sz), R = new Uint8Array(N * sz), M = new Uint8Array(NM * sz)
-  const names: string[] = [], hasH: boolean[] = [], cA: Uint8Array[] = [], cH: Uint8Array[] = [], cR: Uint8Array[] = []
   const urls: string[] = [], mThumbs: string[] = [], matThumbs: string[] = []
-  const blobOf = (e: any) => new Blob([new Uint8Array(buf, base + e.o, e.l) as any], { type: e.t })
   const urlOf = (e: any) => { const u = URL.createObjectURL(blobOf(e)); urls.push(u); return u }
-  for (let i = 0; i < N; i++) {
-    const m = J.materials[i]
-    const blob = (k: string) => blobOf(m[k])
-    const a = A.subarray(i * sz * 4, (i + 1) * sz * 4), h = H.subarray(i * sz, (i + 1) * sz), r = R.subarray(i * sz, (i + 1) * sz)
-    let apix: Uint8ClampedArray | null = null
-    if (m.a) { apix = await decode(blob('a')); flipRows(apix, a, 4, 4, 0) }
-    else for (let p = 0; p < sz; p++) { a[p * 4] = GRAY[0]; a[p * 4 + 1] = GRAY[1]; a[p * 4 + 2] = GRAY[2]; a[p * 4 + 3] = 255 }
-    if (m.h) flipRows(await decode(blob('h')), h, 1, 4, 0)
-    else h.fill(128)
-    if (m.r) flipRows(await decode(blob('r')), r, 1, 4, 1)
-    else r.fill(255)
-    if (m.th) matThumbs.push(urlOf(m.th))
-    else if (apix) { const u = await thumbFromPixels(apix); urls.push(u); matThumbs.push(u) }
-    else matThumbs.push('')
-    names.push(m.name); hasH.push(!!m.h); cA.push(a); cH.push(h); cR.push(r)
-  }
+  cat = J.materials.map((m: any) => ({ name: m.name, m }))
+  catIdx = new Map(cat.map((c, i) => [c.name, i]))
+  cat.forEach(c => matThumbs.push(c.m.th ? urlOf(c.m.th) : ''))
+  const M = new Uint8Array(NM * sz)
   const maskNames: string[] = [], cM: Uint8Array[] = []
   for (let i = 0; i < NM; i++) {
     const m = J.masks[i]
@@ -140,19 +204,21 @@ export async function loadPack(buf: ArrayBuffer) {
     maskNames.push(m.name); cM.push(d)
     mThumbs.push(m.th ? urlOf(m.th) : '')
   }
-  matLib.albedo && matLib.albedo.dispose(); matLib.height && matLib.height.dispose(); matLib.rough && matLib.rough.dispose(); matLib.mask && matLib.mask.dispose()
+  matLib.mask && matLib.mask.dispose()
   thumbUrls.forEach(u => URL.revokeObjectURL(u)); thumbUrls = urls
-  matLib.names = names; matLib.hasH = hasH; matLib.cpuA = cA; matLib.cpuH = cH; matLib.cpuR = cR
+  cache.clear()
+  matLib.albedo && matLib.albedo.dispose(); matLib.height && matLib.height.dispose(); matLib.rough && matLib.rough.dispose()
+  matLib.names = []; matLib.hasH = []; matLib.cpuA = []; matLib.cpuH = []; matLib.cpuR = []
+  matLib.albedo = matLib.height = matLib.rough = null
+  matLib.allNames = cat.map(c => c.name)
   matLib.maskNames = maskNames; matLib.cpuM = cM
-  matLib.albedo = N ? makeArr(A, N, THREE.RGBAFormat) : null
-  matLib.height = N ? makeArr(H, N, THREE.RedFormat) : null
-  matLib.rough = N ? makeArr(R, N, THREE.RedFormat) : null
   matLib.mask = NM ? makeArr(M, NM, THREE.RedFormat) : null
   matLib.version++
-  store.mats = names.slice(); store.matThumbs = matThumbs
+  store.mats = matLib.allNames.slice(); store.matThumbs = matThumbs
   store.masks = maskNames.slice(); store.maskThumbs = mThumbs
-  if (!names.includes(store.poly.mat)) store.poly.mat = names[0] || ''
+  if (!catIdx.has(store.poly.mat)) store.poly.mat = matLib.allNames[0] || ''
   if (store.poly.mask && !maskNames.includes(store.poly.mask)) store.poly.mask = ''
+  if (store.poly.mat) await ensureMats([store.poly.mat])
 }
 
 export async function loadDefaultPack() {

@@ -2,6 +2,8 @@
 import { getEngine } from '../three/engine'
 import { store } from '../state'
 import ThumbPicker from './ThumbPicker.vue'
+import MatPicker from './MatPicker.vue'
+import { ref } from 'vue'
 
 /**
  * Block-mesh toolkit (LEFT side) — the editing tools of the selected block
@@ -13,7 +15,14 @@ import ThumbPicker from './ThumbPicker.vue'
 const eng = () => getEngine()
 const p = store.poly
 
-const onOp = (op: 'flattenAll' | 'push' | 'scaleUp' | 'scaleDown' | 'collapseCenter' | 'collapseUp' | 'collapseDown' | 'collapseLeft' | 'collapseRight') => eng().polyOp(op)
+const open = ref({ sel: true, edit: true, paint: true })
+const modes: { id: 'object' | 'vertex' | 'edge' | 'face'; label: string; key: string }[] = [
+  { id: 'object', label: 'Object', key: 'F8' },
+  { id: 'vertex', label: 'Vertex', key: 'F9' },
+  { id: 'edge', label: 'Edge', key: 'F10' },
+  { id: 'face', label: 'Face', key: 'F11' },
+]
+const onOp = (op: 'push' | 'scaleUp' | 'scaleDown' | 'collapseCenter' | 'collapseUp' | 'collapseDown' | 'collapseLeft' | 'collapseRight') => eng().polyOp(op)
 </script>
 
 <template>
@@ -23,50 +32,65 @@ const onOp = (op: 'flattenAll' | 'push' | 'scaleUp' | 'scaleDown' | 'collapseCen
       <span class="blk-chip">Block mesh</span>
     </div>
 
-    <div class="sec">Faces</div>
-    <div class="row" style="color:var(--mut)">
-      {{ p.faceCount === 0 ? 'R-click a face to select it' : p.faceCount === 1 ? '1 face selected' : p.faceCount + ' faces selected' }}
+    <div class="modes">
+      <button
+        v-for="m in modes"
+        :key="m.id"
+        :class="{ on: p.mode === m.id }"
+        :title="m.label + ' mode (' + m.key + ')'"
+        @click="eng().setPolyMode(m.id)"
+      >{{ m.label }}</button>
     </div>
-    <div class="row" style="color:var(--mut);font-size:11px">
-      Hold LMB to add cubes (drag to fill) · Ctrl+LMB carves<br />
-      RMB select · drag RMB to sweep · Shift+RMB add / remove
+    <div class="row hint">
+      {{ p.mode === 'object' ? 'LMB adds cubes · Ctrl+LMB carves · RMB selects face' :
+         'LMB select · Shift add/remove · drag sweeps · W/E/R transform · F8 object' }}
     </div>
-    <button :style="p.editing ? 'background:var(--acc);color:#fff' : ''" @click="eng().polyFaceEdit()">
-      {{ p.editing ? 'Editing face — W move · E rotate · R scale · Q exit' : 'Edit selected face' }}
+    <div class="row hint">
+      {{ p.mode === 'vertex' ? p.vertCount + ' vertices' : p.mode === 'edge' ? p.edgeCount + ' edges' : p.faceCount + ' faces' }} selected
+    </div>
+
+    <button :class="{ on: p.loopCut }" title="Loop cut (L): hover an edge to preview the cut, click to apply" @click="eng().polyLoopCut()">
+      {{ p.loopCut ? 'Loop cut — hover an edge, click to cut · Esc' : 'Loop cut (L)' }}
     </button>
-    <button @click="onOp('flattenAll')">Reset distortion</button>
-    <label>Collapse toward (as seen on screen)</label>
-    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px">
-      <span></span>
-      <button title="Collapse onto the edge that is up on screen" @click="onOp('collapseUp')">↑</button>
-      <span></span>
-      <button title="Collapse onto the edge that is left on screen" @click="onOp('collapseLeft')">←</button>
-      <button title="Collapse to a point" @click="onOp('collapseCenter')">●</button>
-      <button title="Collapse onto the edge that is right on screen" @click="onOp('collapseRight')">→</button>
-      <span></span>
-      <button title="Collapse onto the edge that is down on screen" @click="onOp('collapseDown')">↓</button>
-      <span></span>
-    </div>
-    <button @click="onOp('push')">Add cube</button>
 
     <hr />
-    <div class="sec">Paint</div>
-    <label>Material <span>{{ p.mat || '—' }}</span></label>
-    <ThumbPicker v-model="p.mat" :items="store.mats" :thumbs="store.matThumbs" empty="no materials loaded" />
-    <label title="With a mask the material is painted as an overlay: it shows where the mask is white, the face's existing material shows through where it is black">
-      Mask <span>{{ p.mask || 'none' }}</span>
-    </label>
-    <ThumbPicker v-model="p.mask" :items="store.masks" :thumbs="store.maskThumbs" none="No mask — replaces the material" empty="no masks in assets/masks" />
-    <div class="row" style="color:var(--mut);font-size:11px">
-      {{ p.mask ? 'Brush tip = the mask image, stamped once at the brush size (white = paint)' : 'Brush tip = soft round dab' }}
-    </div>
-    <button @click="eng().paintSelected()">Set material of selected faces</button>
-    <button :style="p.paint ? 'background:var(--acc);color:#fff' : ''" @click="p.paint = !p.paint">
-      {{ p.paint ? 'Painting — LMB stamp / drag · Ctrl+LMB erase' : 'Paint with brush' }}
-    </button>
-    <label>Brush size <span>{{ p.brush }} px</span></label>
-    <input type="range" min="10" max="500" step="5" v-model.number="p.brush" />
-    <button @click="eng().clearPaint()">Clear brush paint</button>
+    <div class="sec clk" @click="open.edit = !open.edit">{{ open.edit ? '▾' : '▸' }} Faces</div>
+    <template v-if="open.edit">
+      <label>Collapse toward (as seen on screen)</label>
+      <div class="pad">
+        <span></span>
+        <button title="Collapse onto the edge that is up on screen" @click="onOp('collapseUp')">↑</button>
+        <span></span>
+        <button title="Collapse onto the edge that is left on screen" @click="onOp('collapseLeft')">←</button>
+        <button title="Collapse to a point" @click="onOp('collapseCenter')">●</button>
+        <button title="Collapse onto the edge that is right on screen" @click="onOp('collapseRight')">→</button>
+        <span></span>
+        <button title="Collapse onto the edge that is down on screen" @click="onOp('collapseDown')">↓</button>
+        <span></span>
+      </div>
+      <button @click="onOp('push')">Add cube</button>
+    </template>
+
+    <hr />
+    <div class="sec clk" @click="open.paint = !open.paint">{{ open.paint ? '▾' : '▸' }} Paint</div>
+    <template v-if="open.paint">
+      <label>Material <span class="nm">{{ p.mat || '—' }}</span></label>
+      <MatPicker v-model="p.mat" :items="store.mats" :thumbs="store.matThumbs" />
+      <label title="With a mask the material is painted as an overlay: it shows where the mask is white, the face's existing material shows through where it is black">
+        Mask <span class="nm">{{ p.mask || 'none' }}</span>
+      </label>
+      <ThumbPicker v-model="p.mask" :items="store.masks" :thumbs="store.maskThumbs" none="No mask — replaces the material" empty="no masks in assets/masks" />
+      <div class="row hint">
+        {{ p.mask ? 'Brush tip = the mask image, stamped once at the brush size (white = paint)' : 'Brush tip = soft round dab' }}
+      </div>
+      <button @click="eng().paintSelected()">Set material of selected faces</button>
+      <button :class="{ on: p.paint }" @click="p.paint = !p.paint">
+        {{ p.paint ? 'Painting — LMB stamp / drag · Ctrl+LMB erase' : 'Paint with brush' }}
+      </button>
+      <label>Brush size <span>{{ p.brush }} px</span></label>
+      <input type="range" min="10" max="500" step="5" v-model.number="p.brush" />
+      <button @click="eng().clearPaint()">Clear brush paint</button>
+    </template>
   </div>
 </template>
 
@@ -75,4 +99,12 @@ const onOp = (op: 'flattenAll' | 'push' | 'scaleUp' | 'scaleDown' | 'collapseCen
 .blk-head b{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .blk-chip{flex:0 0 auto;color:var(--mut);font-size:10px;border:1px solid var(--line);border-radius:8px;padding:0 7px}
 .sec{color:var(--mut);font-size:10px;text-transform:uppercase;letter-spacing:.08em;margin:2px 0 4px}
+.clk{cursor:pointer;user-select:none}
+.hint{color:var(--mut);font-size:11px;margin-top:4px}
+.modes{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;margin:4px 0}
+.modes button{padding:4px 0;font-size:11px}
+button.on{background:var(--acc);color:#fff}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}
+.nm{max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+hr{margin:8px 0}
 </style>

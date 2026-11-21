@@ -53,6 +53,16 @@ through `state.ts` (`store`) and method calls (`getEngine()`). Transform fields
 update the DOM inputs imperatively in `TransformBox.vue` (skipping the focused
 one) to preserve the original never-clobber-while-typing behaviour.
 
+## 1.1.0 changes — component modes, loop cut, big material libraries
+
+- **Edit modes** (block mesh): Object / Vertex / Edge / Face, Maya keys: **F8** object↔component, **F9** vertex, **F10** edge, **F11** face. In component modes LMB selects (Shift add/remove, drag sweeps), W/E/R move/rotate/scale the selection around its bounding-box centre. The selection is converted when you change type.
+- **Selection overlay**: every highlighted face is a single quad from its 4 corners (outline + soft fill), no tessellated wireframe. Component modes show the quad cage; orange = selected, yellow = under cursor.
+- **Loop cut** (button or **L**): hover an edge to preview the cut (cyan), click to apply. Inserts a layer through the whole block layer across that edge; the shape is preserved exactly. Brush paint on the side faces of the split layer is dropped.
+- **Materials**: filter box + virtual-scrolled list (thousands of materials stay fast). Materials are decoded and uploaded **on demand** (only the ones used by the brush or painted on a mesh, max 48 resident), so a pack with 1000 materials no longer needs GBs of memory at load.
+- **Masks**: 32 px thumbnails, no scrolling.
+- Block toolkit: collapsible sections, wider panel.
+- Merged from the parallel changes: per-edge adaptive tessellation with view-dependent LOD (crack-free, triangle budget), bump lighting from height maps and smooth-angle shading (new Bump / Smooth angle sliders), 4-material weighted paint tiles (old saves are converted on load), seam-safe paint displacement.
+
 ## 1.0.7 changes — hidden lights keep lighting, emission, shading selector back, block toolkit left, collapsible global settings
 
 - **Hiding a light no longer disables it.** The eye icon / **H** now hides only

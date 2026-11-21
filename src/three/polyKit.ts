@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { store } from '../state'
 import { matLib, sample, RES } from './matLib'
 
 /**
@@ -39,7 +40,11 @@ import { matLib, sample, RES } from './matLib'
  */
 export const EXTRUDE_STEP = 1 // one cube: a push always adds a same-size voxel
 export const SCALE_STEP = 0.2
-const MAX_SUB = 12 // hard cap per axis, keeps the density slider safe
+const MAX_SUB = 64 // hard cap per edge (slider 8 x view LOD 8)
+let tessLod = 1 // view-dependent multiplier on the density slider (set from userData.lod, 1 for export/bake)
+let noLod = false
+let edgeN: Map<string, number> | null = null // segments per shared edge (see edgeCounts)
+const tessScale = new THREE.Vector3(1, 1, 1) // world scale of the object being tessellated
 
 export interface PolyData {
   verts: THREE.Vector3[]
@@ -154,14 +159,14 @@ export function makeCube(pos: THREE.Vector3, matName: string | null = null): any
     polyData: { verts: [], faces: [], keys: [], meta: [], fmap: new Map() } as PolyData,
     cells: new Map<string, number[]>([[ck(0, 0, 0), [0, 0, 0]]]),
     off: new Map<string, number[]>(),
-    tess: 2, uvTile: 1, dispScale: 0.03, rough: 0.8,
+    tess: 2, uvTile: 1, dispScale: 0.03, rough: 0.8, bump: 1, crease: 40,
     paint: new Map<string, string>(),          // face key ("x|y|z#d") -> base material name
     tiles: new Map<string, PTile>(),           // face key -> screen-painted layer (coverage + material id)
     palette: [] as string[],                   // material names referenced by the tiles (id - 1)
     paintVer: 0,
   }
   root.position.copy(pos)
-  root.scale.setScalar(0.2) // 0.2 m voxel; pushes are local so chunks always match cube size
+  root.scale.setScalar(1) // 1 m voxel (scene units are meters); pushes are local so chunks always match cube size
   polyShader(root, mat)
   rebuild(root)
   if (matName && matLib.index(matName) >= 0) { // a new block mesh starts with the selected material, not blank
@@ -271,7 +276,55 @@ export function quadPoint(pd: PolyData, o: number[], u: number, v: number): THRE
     .addScaledVector(d, (1 - u) * v)
 }
 
-const clampSub = (x: number) => Math.max(1, Math.min(MAX_SUB, Math.round(x)))
+const clampSub = (x: number) => Math.max(1, Math.min(MAX_SUB, Math.ceil(x - 1e-6)))
+/** World-space length of the edge a-b (object scale applied). */
+const wlen = (a: THREE.Vector3, b: THREE.Vector3) => Math.hypot((a.x - b.x) * tessScale.x, (a.y - b.y) * tessScale.y, (a.z - b.z) * tessScale.z)
+
+const ekey = (a: number, b: number) => a < b ? a + '_' + b : b + '_' + a
+
+/**
+ * Segments for every edge of the mesh. An edge's count depends on its world length (same density everywhere),
+ * and OPPOSITE edges of a quad are forced equal (union-find over edge loops, count = the longest edge of the
+ * loop). Both faces that share an edge therefore always use the same count, and a quad's grid matches all four
+ * of its edges: no T-junctions, no cracks, even on stretched / flared faces and big single faces.
+ */
+function edgeCounts(pd: PolyData, d: number): Map<string, number> {
+  const par = new Map<string, string>()
+  const find = (k: string): string => { let r = k; while (par.get(r) !== r) r = par.get(r)!; let c = k; while (par.get(c) !== r) { const n = par.get(c)!; par.set(c, r); c = n } return r }
+  const add = (k: string) => { if (!par.has(k)) par.set(k, k) }
+  const len = new Map<string, number>()
+  const reg = (a: number, b: number) => { const k = ekey(a, b); add(k); if (!len.has(k)) len.set(k, wlen(pd.verts[a], pd.verts[b])); return k }
+  pd.faces.forEach(f => {
+    const o = faceOutline(pd, f)
+    const ks = o.map((v, i) => reg(v, o[(i + 1) % o.length]))
+    if (f.length === 4 && o.length === 4) {
+      const u = (x: string, y: string) => { const a = find(x), b = find(y); if (a !== b) par.set(a, b) }
+      u(ks[0], ks[2]); u(ks[1], ks[3])
+    }
+  })
+  const mx = new Map<string, number>()
+  len.forEach((l, k) => { const r = find(k); mx.set(r, Math.max(mx.get(r) || 0, l)) })
+  const out = new Map<string, number>()
+  len.forEach((_, k) => out.set(k, clampSub(mx.get(find(k))! * d)))
+  return out
+}
+
+/** Triangle count of the object at a given view LOD (cheap, no geometry built). */
+export function estimateTris(root: any, lod: number): number {
+  const u = root.userData, pd: PolyData = u.polyData
+  root.updateMatrixWorld(true)
+  tessScale.setFromMatrixScale(root.children[0].children[0].matrixWorld)
+  const m = edgeCounts(pd, lod * (u.tess || 1))
+  let t = 0
+  pd.faces.forEach(f => {
+    const o = faceOutline(pd, f)
+    const en = (i: number) => m.get(ekey(o[i], o[(i + 1) % o.length]))!
+    if (f.length >= 5) for (let k = 0; k < 4; k++) t += en(k) * en(k)
+    else if (o.length === 4) t += 2 * en(0) * en(1)
+    else t += Math.max(en(0), en(1), en(2)) ** 2
+  })
+  return t
+}
 
 /** Barycentric grid of triangle (a,b,c): i toward b, j toward c. */
 function baryFan(w: GeoSink, a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, s: number, P2: (p: THREE.Vector3) => [number, number]): number {
@@ -304,19 +357,22 @@ export function tessFace(w: GeoSink, pd: PolyData, f: number[], cell: number): n
   const [t1, t2] = uvBasis(n)
   const P2 = (p: THREE.Vector3): [number, number] => [p.dot(t1), p.dot(t2)]
   const o = faceOutline(pd, f)
-  const N = clampSub(1 / cell)
+  const d = tessLod / cell // segments per WORLD unit
+  const V = (i: number) => pd.verts[o[i]]
+  const en = (i: number) => { const j = (i + 1) % o.length; return (edgeN && edgeN.get(ekey(o[i], o[j]))) || clampSub(wlen(V(i), V(j)) * d) }
 
   if (f.length >= 5) {
     const c = pd.verts[f[4]]
     let count = 0
-    for (let k = 0; k < 4; k++) count += baryFan(w, pd.verts[o[k]], pd.verts[o[(k + 1) % 4]], c, N, P2)
+    for (let k = 0; k < 4; k++) count += baryFan(w, V(k), V((k + 1) % 4), c, en(k), P2)
     return count
   }
 
   if (o.length === 4) {
+    const Nu = en(0), Nv = en(1) // opposite edges share a count (edgeCounts), so the grid fits all 4 edges
     let count = 0
-    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
-      const fu: [number, number][] = [[i / N, j / N], [(i + 1) / N, j / N], [(i + 1) / N, (j + 1) / N], [i / N, (j + 1) / N]]
+    for (let i = 0; i < Nu; i++) for (let j = 0; j < Nv; j++) {
+      const fu: [number, number][] = [[i / Nu, j / Nv], [(i + 1) / Nu, j / Nv], [(i + 1) / Nu, (j + 1) / Nv], [i / Nu, (j + 1) / Nv]]
       const ids = fu.map(([a, b]) => { const p = quadPoint(pd, o, a, b); return addV(w, p, P2(p), [a, b]) })
       tri(w, ids[0], ids[1], ids[2])
       tri(w, ids[0], ids[2], ids[3])
@@ -326,7 +382,7 @@ export function tessFace(w: GeoSink, pd: PolyData, f: number[], cell: number): n
   }
 
   const [a, b, c] = o.map(i => pd.verts[i])
-  return baryFan(w, a, b, c, N, P2)
+  return baryFan(w, a, b, c, Math.max(en(0), en(1), en(2)), P2)
 }
 
 /** Base material layer of every face of the current topology. */
@@ -337,7 +393,7 @@ function faceLayers(root: any): { base: number[] } {
   return { base }
 }
 
-interface Built { w: GeoSink; nrm: Float32Array; owner: Int32Array; faces: number[] }
+interface Built { w: GeoSink; nrm: Float32Array; owner: Int32Array; faces: number[]; sn: Float32Array }
 
 /**
  * Build the render buffers. Vertices are welded per (position, material) so the
@@ -347,8 +403,12 @@ interface Built { w: GeoSink; nrm: Float32Array; owner: Int32Array; faces: numbe
  */
 function build(root: any, weld: boolean): Built {
   regen(root)
+  root.updateMatrixWorld(true)
+  tessLod = noLod ? 1 : (root.userData.lod || 1)
+  tessScale.setFromMatrixScale(root.children[0].children[0].matrixWorld)
   const pd: PolyData = root.userData.polyData
   const cell = 1 / (root.userData.tess || 1)
+  edgeN = edgeCounts(pd, tessLod / cell) // per-edge-loop segment counts for this build
   const L = faceLayers(root)
   const w = newSink(weld)
   pd.faces.forEach((f, i) => { w.curF = i; w.curMat = L.base[i]; tessFace(w, pd, f, cell) })
@@ -375,7 +435,34 @@ function build(root: any, weld: boolean): Built {
     const l = Math.hypot(acc[k * 3], acc[k * 3 + 1], acc[k * 3 + 2]) || 1
     acc[k * 3] /= l; acc[k * 3 + 1] /= l; acc[k * 3 + 2] /= l
   }
-  return { w, nrm: acc, owner, faces: pd.faces.map((_, i) => i) }
+  // shading normals: smooth only across faces closer than the crease angle (hard cube edges stay hard, gentle slopes smooth out)
+  const nvv = w.kid.length, sn = new Float32Array(nvv * 3)
+  const perKey = new Map<number, Map<number, number[]>>() // welded key -> face -> area-weighted normal sum
+  for (let t = 0; t < w.idx.length; t += 3) {
+    const a = w.idx[t], b = w.idx[t + 1], c = w.idx[t + 2]
+    A.fromArray(pos, a * 3); B.fromArray(pos, b * 3); C.fromArray(pos, c * 3)
+    const n = B.sub(A).cross(C.sub(A))
+    const f = w.fid[a]
+    for (const v of [a, b, c]) {
+      const k = w.kid[v]
+      let m = perKey.get(k); if (!m) { m = new Map(); perKey.set(k, m) }
+      const e = m.get(f); if (e) { e[0] += n.x; e[1] += n.y; e[2] += n.z } else m.set(f, [n.x, n.y, n.z])
+    }
+  }
+  const cosC = Math.cos(Math.min(180, Math.max(0, root.userData.crease ?? 40)) * Math.PI / 180)
+  for (let v = 0; v < nvv; v++) {
+    const m = perKey.get(w.kid[v])!, own = m.get(w.fid[v])
+    if (!own) continue
+    const ol = Math.hypot(own[0], own[1], own[2]) || 1
+    let x = 0, y = 0, z = 0
+    m.forEach(e => {
+      const el = Math.hypot(e[0], e[1], e[2]) || 1
+      if ((e[0] * own[0] + e[1] * own[1] + e[2] * own[2]) / (el * ol) >= cosC - 1e-6) { x += e[0]; y += e[1]; z += e[2] }
+    })
+    const l = Math.hypot(x, y, z) || 1
+    sn[v * 3] = x / l; sn[v * 3 + 1] = y / l; sn[v * 3 + 2] = z / l
+  }
+  return { w, nrm: acc, owner, faces: pd.faces.map((_, i) => i), sn }
 }
 
 /**
@@ -385,7 +472,7 @@ function build(root: any, weld: boolean): Built {
  */
 export function rebuild(root: any) {
   const mesh: THREE.Mesh = root.children[0].children[0]
-  const { w, nrm, owner } = build(root, true)
+  const { w, nrm, owner, sn } = build(root, true)
   const L = syncPaint(root)
   const nv = w.kid.length
   const normal = new Float32Array(nv * 3), dm = new Float32Array(nv)
@@ -396,7 +483,8 @@ export function rebuild(root: any) {
   }
   const g = new THREE.BufferGeometry()
   g.setAttribute('position', new THREE.Float32BufferAttribute(w.pos, 3))
-  g.setAttribute('normal', new THREE.BufferAttribute(normal, 3))
+  g.setAttribute('normal', new THREE.BufferAttribute(normal, 3)) // welded: displacement direction (must match across faces)
+  g.setAttribute('aSN', new THREE.BufferAttribute(sn, 3)) // shading normal (crease angle)
   g.setAttribute('uv', new THREE.Float32BufferAttribute(w.uv, 2))
   g.setAttribute('aMat', new THREE.Float32BufferAttribute(w.mat, 1))
   const puv = new Float32Array(nv * 2), PSa = L.T - 2 * L.pad
@@ -407,6 +495,18 @@ export function rebuild(root: any) {
   }
   g.setAttribute('aPUV', new THREE.BufferAttribute(puv, 2))
   g.setAttribute('aDMat', new THREE.BufferAttribute(dm, 1))
+  // vertices on a face border: each face has its own paint tile, so paint-driven displacement there would differ per side and tear the seam
+  const edgeA = new Float32Array(nv)
+  for (let v = 0; v < nv; v++) { const fu = w.fuv[v * 2], fv = w.fuv[v * 2 + 1]; edgeA[v] = (fu < 1e-4 || fu > 1 - 1e-4 || fv < 1e-4 || fv > 1 - 1e-4) ? 1 : 0 }
+  g.setAttribute('aEdge', new THREE.BufferAttribute(edgeA, 1))
+  const pids = new Float32Array(nv * 4).fill(-1)
+  g.setAttribute('aPIds', new THREE.BufferAttribute(pids, 4))
+  const fr = new Map<number, [number, number]>() // face -> [first, last] vertex (a face's vertices are contiguous)
+  for (let v = 0; v < nv; v++) { const r = fr.get(w.fid[v]); if (r) r[1] = v; else fr.set(w.fid[v], [v, v]) }
+  root.userData.faceRange = fr
+  { const sh: any = mesh.material && (mesh.material as any).userData.shader; if (sh && sh.uniforms.uVtxStep) sh.uniforms.uVtxStep.value = 1 / ((root.userData.tess || 1) * (root.userData.lod || 1)) }
+  const lmI = libMap(root.userData)
+  for (let fi = 0; fi < L.keys.length; fi++) writeFaceIds(root, g, fi, root.userData.tiles.get(L.keys[fi]), lmI)
   g.setIndex(w.idx)
   if (root.userData.baked) { // geometry changed -> bake is stale
     const mt: any = mesh.material; mt.vertexColors = false; mt.needsUpdate = true
@@ -419,6 +519,15 @@ export function rebuild(root: any) {
   root.userData.tris = null // clear the countTris cache
 }
 
+/** Material-library layer of each of a face's 4 paint slots → aPIds of all the face's vertices (-1 = none). */
+function writeFaceIds(root: any, g: THREE.BufferGeometry, fi: number, tile: PTile | undefined, lm: number[]) {
+  const r = (root.userData.faceRange as Map<number, [number, number]> | undefined)?.get(fi)
+  if (!r) return
+  const a = g.getAttribute('aPIds') as THREE.BufferAttribute
+  for (let v = r[0]; v <= r[1]; v++) for (let k = 0; k < 4; k++) (a.array as Float32Array)[v * 4 + k] = tile && tile.ids[k] ? lm[tile.ids[k]] - 1 : -1
+  a.needsUpdate = true
+}
+
 // ---------- face picking ----------
 
 /** Map a raycast triangle index to a topology face index (null if none). */
@@ -429,35 +538,360 @@ export function triToFace(root: any, triIdx: number): number | null {
   return f == null ? null : f
 }
 
-/** Highlight overlay: orange wireframe shell around every selected face + the aimed one. */
-export function updateHighlight(root: any) {
-  const pd: PolyData = root.userData.polyData
-  const cell = 1 / (root.userData.tess || 1)
-  const aim = root.userData.polyAim
-  const list = new Set<number>(getFaceSel(root))
-  if (aim != null) list.add(aim)
-  let hl: any = root.userData.polyHighlight
+// ---------- component selection (vertex / edge / face) ----------
 
-  const valid = Array.from(list).filter(i => i < pd.faces.length)
-  if (!valid.length) {
-    if (hl) hl.visible = false
-    return
+export type PolyMode = 'object' | 'vertex' | 'edge' | 'face'
+const edgeKey = (a: string, b: string) => (a < b ? a + '~' + b : b + '~' + a)
+
+function kmap(pd: PolyData): Map<string, number> {
+  const a: any = pd
+  if (a._kf !== pd.keys) { a._kf = pd.keys; a._km = new Map(pd.keys.map((k, i) => [k, i] as [string, number])) }
+  return a._km
+}
+const quad = (f: number[]) => (f.length >= 5 ? f.slice(0, 4) : f)
+
+/** Stable ids of the selection in a mode (vertex: lattice key, edge: "a~b", face: "cell#dir"). */
+export function getCompKeys(root: any, mode: PolyMode): string[] {
+  const u = root.userData
+  if (mode === 'vertex') { const m = kmap(u.polyData); return (u.polyVKeys || []).filter((k: string) => m.has(k)) }
+  if (mode === 'edge') { const m = kmap(u.polyData); return (u.polyEKeys || []).filter((k: string) => k.split('~').every(x => m.has(x))) }
+  return getFaceSel(root).map(fi => faceKey(root, fi)!).filter(Boolean)
+}
+export function setCompKeys(root: any, mode: PolyMode, keys: string[]) {
+  const u = root.userData, ks = Array.from(new Set(keys))
+  if (mode === 'vertex') u.polyVKeys = ks
+  else if (mode === 'edge') u.polyEKeys = ks
+  else setFaceSel(root, facesFromKeys(root, ks))
+}
+export function getFaceKeysAll(root: any): string[] { return getFaceSel(root).map(fi => faceKey(root, fi)!).filter(Boolean) }
+
+/** Unique vertex indices touched by the selection of `mode` (what the gizmo moves). */
+export function selectedVerts(root: any, mode: PolyMode): number[] {
+  const pd: PolyData = root.userData.polyData, m = kmap(pd), out = new Set<number>()
+  if (mode === 'vertex') getCompKeys(root, 'vertex').forEach(k => out.add(m.get(k)!))
+  else if (mode === 'edge') getCompKeys(root, 'edge').forEach(k => k.split('~').forEach(x => out.add(m.get(x)!)))
+  else getFaceSel(root).forEach(fi => pd.faces[fi] && quad(pd.faces[fi]).forEach(vi => out.add(vi)))
+  return Array.from(out)
+}
+
+function faceEdgeKeys(root: any, fi: number): string[] {
+  const pd: PolyData = root.userData.polyData, f = quad(pd.faces[fi])
+  return f.map((vi, i) => edgeKey(pd.keys[vi], pd.keys[f[(i + 1) % f.length]]))
+}
+
+/** Maya-style: keep the selection when the component type changes (converted to the new type). */
+export function convertSel(root: any, from: PolyMode, to: PolyMode) {
+  const u = root.userData, pd: PolyData = u.polyData
+  if (from === to) return
+  const vs = new Set(getCompKeys(root, 'vertex')), es = new Set(getCompKeys(root, 'edge')), fk = getFaceSel(root)
+  let nv: string[] = [], ne: string[] = [], nf: number[] = []
+  if (from === 'face' || from === 'object') {
+    fk.forEach(fi => { quad(pd.faces[fi]).forEach(vi => nv.push(pd.keys[vi])); faceEdgeKeys(root, fi).forEach(k => ne.push(k)) })
+    nf = fk
+  } else if (from === 'edge') {
+    es.forEach(k => k.split('~').forEach(x => nv.push(x)))
+    ne = Array.from(es)
+    pd.faces.forEach((f, fi) => { if (faceEdgeKeys(root, fi).every(k => es.has(k))) nf.push(fi) })
+  } else {
+    nv = Array.from(vs)
+    pd.faces.forEach((f, fi) => { if (quad(f).every(vi => vs.has(pd.keys[vi]))) { nf.push(fi); faceEdgeKeys(root, fi).forEach(k => ne.push(k)) } })
   }
-  if (!hl) {
-    hl = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: 0xff6a00, wireframe: true, depthTest: false, transparent: true, opacity: 0.9, toneMapped: false }))
-    hl.renderOrder = 998
-    hl.raycast = () => {}
-    hl.userData.skipTri = true
-    root.userData.polyHighlight = hl
-    root.children[0].add(hl)
+  if (to === 'vertex') { u.polyVKeys = Array.from(new Set(nv)); }
+  else if (to === 'edge') { u.polyEKeys = Array.from(new Set(ne)) }
+  else setFaceSel(root, Array.from(new Set(nf)))
+}
+
+const dSeg = (p: THREE.Vector3, a: THREE.Vector3, b: THREE.Vector3) => {
+  const ab = b.clone().sub(a), t = Math.max(0, Math.min(1, p.clone().sub(a).dot(ab) / (ab.lengthSq() || 1)))
+  return p.distanceTo(a.clone().addScaledVector(ab, t))
+}
+
+/** Component of `mode` on face fi nearest to local-space point p. */
+export function pickComponent(root: any, mode: PolyMode, fi: number, p: THREE.Vector3): { id: string; v?: number; e?: [number, number] } | null {
+  const pd: PolyData = root.userData.polyData, f = pd.faces[fi]
+  if (!f) return null
+  const q = quad(f)
+  if (mode === 'vertex') {
+    let best = Infinity, bv = q[0]
+    q.forEach(vi => { const d = pd.verts[vi].distanceTo(p); if (d < best) { best = d; bv = vi } })
+    return { id: pd.keys[bv], v: bv }
   }
-  const w = newSink(false)
-  valid.forEach(i => tessFace(w, pd, pd.faces[i], cell))
+  if (mode === 'edge') {
+    let best = Infinity, be: [number, number] = [q[0], q[1]]
+    q.forEach((vi, i) => { const wi = q[(i + 1) % q.length], d = dSeg(p, pd.verts[vi], pd.verts[wi]); if (d < best) { best = d; be = [vi, wi] } })
+    return { id: edgeKey(pd.keys[be[0]], pd.keys[be[1]]), e: be }
+  }
+  return { id: faceKey(root, fi)! }
+}
+
+// ---------- loop selection (Shift + double-click) ----------
+
+/**
+ * Ids (in `mode`) of the whole loop through the component picked on face fi at local point p.
+ * `prevId` (a component already selected, same mode) sets the direction when it lies in the same
+ * ring; otherwise the loop runs across the edge nearest to p / around the face that was clicked.
+ * Edge / vertex loops: the closed ring of surface edges in one lattice plane. Face loops: the belt of
+ * faces of one block layer (same ring a loop cut would cut).
+ */
+export function loopSelect(root: any, mode: PolyMode, fi: number, p: THREE.Vector3, prevId: string | null): string[] {
+  const pd: PolyData = root.userData.polyData, f = pd.faces[fi], m = pd.meta[fi]
+  if (!f || !m) return []
+  const q = quad(f), n = dirAxis(m.d)
+  // nearest edge of the clicked face
+  let best = Infinity, ne: [number, number] = [q[0], q[1]]
+  q.forEach((vi, i) => { const wi = q[(i + 1) % q.length], d = dSeg(p, pd.verts[vi], pd.verts[wi]); if (d < best) { best = d; ne = [vi, wi] } })
+  const axisOf = (a: string, b: string) => { const A = parseK(a), B = parseK(b); return A.findIndex((v, j) => v !== B[j]) }
+  const bAx = axisOf(pd.keys[ne[0]], pd.keys[ne[1]])
+
+  if (mode === 'face') {
+    let axis = bAx
+    const pm = prevId ? pd.meta[pd.fmap.get(prevId) ?? -1] : null
+    if (pm) {
+      const same = [0, 1, 2].filter(a => pm.c[a] === m.c[a] && dirAxis(pm.d) !== a && dirAxis(m.d) !== a)
+      if (same.length && !same.includes(axis)) axis = same[0]
+    }
+    const k = m.c[axis]
+    const inSet = (i: number) => { const mm = pd.meta[i]; return !!mm && mm.c[axis] === k && dirAxis(mm.d) !== axis }
+    if (!inSet(fi)) return [faceKey(root, fi)!]
+    // connected belt (faces linked through shared edges)
+    const byEdge = new Map<string, number[]>()
+    pd.faces.forEach((g, i) => { if (!inSet(i)) return; faceEdgeKeys(root, i).forEach(e => { const l = byEdge.get(e); if (l) l.push(i); else byEdge.set(e, [i]) }) })
+    const seen = new Set<number>([fi]), st = [fi]
+    while (st.length) { const i = st.pop()!; faceEdgeKeys(root, i).forEach(e => (byEdge.get(e) || []).forEach(j => { if (!seen.has(j)) { seen.add(j); st.push(j) } })) }
+    return Array.from(seen).map(i => faceKey(root, i)!)
+  }
+
+  // edge / vertex: ring of edges in one lattice plane
+  let bEdge: [number, number] = ne, ax = bAx
+  if (mode === 'vertex') {
+    let bv = q[0], bd = Infinity
+    q.forEach(vi => { const d = pd.verts[vi].distanceTo(p); if (d < bd) { bd = d; bv = vi } })
+    if (prevId) {
+      const A = parseK(prevId), B = parseK(pd.keys[bv]), diff = [0, 1, 2].filter(j => A[j] !== B[j])
+      if (diff.length === 1) { ax = diff[0]; const other = q.find(vi => vi !== bv && axisOf(pd.keys[bv], pd.keys[vi]) === ax); if (other != null) bEdge = [bv, other] }
+    }
+    if (bEdge === ne && !ne.includes(bv)) { const e2 = q.map((vi, i) => [vi, q[(i + 1) % q.length]] as [number, number]).find(e => e.includes(bv)); if (e2) { bEdge = e2; ax = axisOf(pd.keys[e2[0]], pd.keys[e2[1]]) } }
+  } else if (prevId) {
+    const [pa, pb] = prevId.split('~'), A0 = parseK(pa), A1 = parseK(pb), B0 = parseK(pd.keys[bEdge[0]])
+    const cand = [0, 1, 2].filter(a => a !== ax && A0[a] === A1[a] && A0[a] === B0[a])
+    if (cand.length === 1) { /* previous edge lies in exactly one candidate plane: that fixes the ring */ }
+    var preferred = cand.length === 1 ? cand[0] : -1
+  }
+  let a = 3 - ax - n
+  if (a === ax || a < 0 || a > 2) a = [0, 1, 2].find(x => x !== ax)!
+  if (typeof preferred === 'number' && preferred >= 0) a = preferred
+  const pc = parseK(pd.keys[bEdge[0]])[a]
+  // surface edges on the plane a = pc that belong to the ring of faces around it (not the faces lying IN the plane)
+  const edges = new Map<string, [number, number]>()
+  pd.faces.forEach((g, gi) => { const gm = pd.meta[gi]; if (!gm || dirAxis(gm.d) === a || (gm.c[a] !== pc && gm.c[a] !== pc - 1)) return; const gq = quad(g); gq.forEach((vi, i) => { const wi = gq[(i + 1) % gq.length]; if (parseK(pd.keys[vi])[a] === pc && parseK(pd.keys[wi])[a] === pc) edges.set(edgeKey(pd.keys[vi], pd.keys[wi]), [vi, wi]) }) })
+  const startK = edgeKey(pd.keys[bEdge[0]], pd.keys[bEdge[1]])
+  if (!edges.has(startK)) return mode === 'vertex' ? [pd.keys[bEdge[0]]] : [startK]
+  const byV = new Map<number, string[]>()
+  edges.forEach(([u, v], k) => { [u, v].forEach(x => { const l = byV.get(x); if (l) l.push(k); else byV.set(x, [k]) }) })
+  const seen = new Set<string>([startK]), st = [startK]
+  while (st.length) { const k = st.pop()!, [u, v] = edges.get(k)!; [u, v].forEach(x => (byV.get(x) || []).forEach(k2 => { if (!seen.has(k2)) { seen.add(k2); st.push(k2) } })) }
+  if (mode === 'edge') return Array.from(seen)
+  const vs = new Set<string>()
+  seen.forEach(k => k.split('~').forEach(x => vs.add(x)))
+  return Array.from(vs)
+}
+
+// ---------- loop cut ----------
+
+const dirAxis = (d: number) => (d < 2 ? 2 : d < 4 ? 1 : 0)
+
+/** The loop that a cut across the edge of face fi nearest to p would make: axis of that edge + block layer. */
+export function loopCutAt(root: any, fi: number, p: THREE.Vector3): { axis: number; k: number } | null {
+  const pd: PolyData = root.userData.polyData, f = pd.faces[fi]
+  if (!f) return null
+  const q = quad(f)
+  let best = Infinity, res: { axis: number; k: number } | null = null
+  q.forEach((vi, i) => {
+    const wi = q[(i + 1) % q.length], d = dSeg(p, pd.verts[vi], pd.verts[wi])
+    if (d >= best) return
+    const ka = parseK(pd.keys[vi]), kb = parseK(pd.keys[wi]), axis = ka.findIndex((v, j) => v !== kb[j])
+    if (axis < 0) return
+    best = d; res = { axis, k: Math.min(ka[axis], kb[axis]) }
+  })
+  return res
+}
+
+/** Preview polyline segments (flat xyz pairs, local space) of the loop: across every outer face of the layer. */
+export function loopCutLine(root: any, axis: number, k: number): number[] {
+  const pd: PolyData = root.userData.polyData, out: number[] = []
+  pd.faces.forEach((f, fi) => {
+    const m = pd.meta[fi]
+    if (!m || m.c[axis] !== k || dirAxis(m.d) === axis) return
+    const q = quad(f), mids: THREE.Vector3[] = []
+    q.forEach((vi, i) => {
+      const wi = q[(i + 1) % q.length], ka = parseK(pd.keys[vi]), kb = parseK(pd.keys[wi])
+      if (ka[axis] !== kb[axis]) mids.push(pd.verts[vi].clone().add(pd.verts[wi]).multiplyScalar(0.5))
+    })
+    if (mids.length === 2) out.push(mids[0].x, mids[0].y, mids[0].z, mids[1].x, mids[1].y, mids[1].z)
+  })
+  return out
+}
+
+/**
+ * Insert a new block layer in the middle of layer k along `axis`. The shape is preserved exactly:
+ * everything above moves up one lattice step and its corner offsets absorb the shift, the new
+ * mid-plane corners sit halfway between the layer's old planes. Paint follows its faces; brush paint
+ * on the side faces of the split layer is dropped; the new half takes the selected material (the faces no longer exist as they were).
+ */
+export function loopCut(root: any, axis: number, k: number): boolean {
+  const u = root.userData
+  const slab: number[][] = []
+  u.cells.forEach((c: number[]) => { if (c[axis] === k) slab.push(c) })
+  if (!slab.length) return false
+  const posOf = (x: number, y: number, z: number) => {
+    const o = u.off.get(ck(x, y, z)) || [0, 0, 0]
+    return [x - 0.5 + o[0], y - 0.5 + o[1], z - 0.5 + o[2]]
+  }
+  const shifted = (c: number[], by: number) => { const q = c.slice(); q[axis] += by; return q }
+  const cells = new Map<string, number[]>()
+  u.cells.forEach((c: number[]) => { const q = c[axis] > k ? shifted(c, 1) : c.slice(); cells.set(ck(q[0], q[1], q[2]), q) })
+  slab.forEach(c => { const q = shifted(c, 1); cells.set(ck(q[0], q[1], q[2]), q) })
+
+  const off = new Map<string, number[]>()
+  const put = (x: number, y: number, z: number, pos: number[]) => {
+    const o = [pos[0] - (x - 0.5), pos[1] - (y - 0.5), pos[2] - (z - 0.5)]
+    if (Math.abs(o[0]) + Math.abs(o[1]) + Math.abs(o[2]) > 1e-6) off.set(ck(x, y, z), o)
+  }
+  const corners = new Set<string>()
+  u.cells.forEach((c: number[]) => CORNER.forEach(cc => corners.add(ck(c[0] + cc[0], c[1] + cc[1], c[2] + cc[2]))))
+  corners.forEach(key => {
+    const q = parseK(key), pos = posOf(q[0], q[1], q[2])
+    if (q[axis] >= k + 1) q[axis] += 1
+    put(q[0], q[1], q[2], pos)
+  })
+  slab.forEach(c => CORNER.forEach(cc => {
+    if (cc[axis] !== 0) return
+    const lo = [c[0] + cc[0], c[1] + cc[1], c[2] + cc[2]], hi = lo.slice(); hi[axis] += 1
+    const a = posOf(lo[0], lo[1], lo[2]), b = posOf(hi[0], hi[1], hi[2])
+    const mid = lo.slice(); mid[axis] = k + 1
+    put(mid[0], mid[1], mid[2], [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2])
+  }))
+
+  const paint = new Map<string, string>()
+  u.paint.forEach((name: string, key: string) => {
+    const [cs, d] = key.split('#'), c = parseK(cs)
+    if (c[axis] > k) { c[axis] += 1; paint.set(ck(c[0], c[1], c[2]) + '#' + d, name) }
+    else paint.set(key, name)
+  })
+  // the whole cut layer (both halves) is filled with the SELECTED material; its old brush paint is removed, nothing is carried over
+  const defMat = store.poly.mat || null
+  slab.forEach(c => {
+    const q = shifted(c, 1)
+    for (const cc of [c, q]) {
+      const base = ck(cc[0], cc[1], cc[2])
+      for (let d = 0; d < 6; d++) {
+        const nm = defMat ?? u.paint.get(ck(c[0], c[1], c[2]) + '#' + d)
+        if (nm) paint.set(base + '#' + d, nm)
+      }
+    }
+  })
+  const tiles = new Map<string, PTile>()
+  u.tiles.forEach((t: PTile, key: string) => {
+    const [cs, ds] = key.split('#'), c = parseK(cs)
+    if (c[axis] > k) { c[axis] += 1; tiles.set(ck(c[0], c[1], c[2]) + '#' + ds, t) }
+    else if (c[axis] < k) tiles.set(key, t)
+  })
+
+  u.cells = cells; u.off = off; u.paint = paint; u.tiles = tiles
+  u.paintVer = (u.paintVer || 0) + 1
+  u.polyVKeys = []; u.polyEKeys = []; u.polyCut = null
+  setFaceSel(root, [])
+  regen(root)
+  return true
+}
+
+// ---------- highlight ----------
+
+const C_SEL = [1, 0.42, 0], C_AIM = [1, 0.88, 0.3]
+
+function mkHl(): any {
+  const g = new THREE.Group()
+  const add = (o: any, ro: number, name: string) => { o.name = name; o.raycast = () => {}; o.userData.skipTri = true; o.frustumCulled = false; o.renderOrder = ro; g.add(o); return o }
+  const E = () => new THREE.BufferGeometry()
+  add(new THREE.LineSegments(E(), new THREE.LineBasicMaterial({ color: 0x7f8c99, transparent: true, opacity: 0.6, toneMapped: false })), 996, 'cage')
+  add(new THREE.Mesh(E(), new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.32, depthTest: false, depthWrite: false, side: THREE.DoubleSide, toneMapped: false })), 997, 'fill')
+  add(new THREE.LineSegments(E(), new THREE.LineBasicMaterial({ vertexColors: true, depthTest: false, toneMapped: false })), 998, 'sel')
+  add(new THREE.Points(E(), new THREE.PointsMaterial({ size: 4, sizeAttenuation: false, color: 0x9aa7b4, toneMapped: false })), 996, 'pall')
+  add(new THREE.Points(E(), new THREE.PointsMaterial({ size: 8, sizeAttenuation: false, vertexColors: true, depthTest: false, toneMapped: false })), 999, 'psel')
+  add(new THREE.LineSegments(E(), new THREE.LineBasicMaterial({ color: 0x35e0ff, depthTest: false, toneMapped: false })), 999, 'cut')
+  return g
+}
+function setGeo(o: any, pos: number[], col?: number[], idx?: number[]) {
   const g = new THREE.BufferGeometry()
-  g.setAttribute('position', new THREE.Float32BufferAttribute(w.pos, 3))
-  g.setIndex(w.idx)
-  hl.geometry.dispose()
-  hl.geometry = g
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+  if (col) g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
+  if (idx) g.setIndex(idx)
+  o.geometry.dispose(); o.geometry = g; o.visible = pos.length > 0
+}
+
+/**
+ * Selection overlay. Every highlighted face is drawn as ONE quad from its 4 corners (outline + soft
+ * fill), never as the tessellated wireframe. Component modes also show the quad cage; vertex mode its
+ * points. Orange = selected, yellow = under the cursor, cyan = loop-cut preview.
+ */
+export function updateHighlight(root: any) {
+  const u = root.userData, pd: PolyData = u.polyData
+  const mode: PolyMode = store.poly.mode
+  let hl = u.polyHighlight
+  if (!hl) { hl = mkHl(); u.polyHighlight = hl; root.children[0].add(hl) }
+  const part = (n: string) => hl.getObjectByName(n)
+  const P = pd.verts, comp = mode !== 'object'
+  const push = (arr: number[], v: THREE.Vector3) => arr.push(v.x, v.y, v.z)
+  const nV = P.length
+
+  // cage
+  const cage: number[] = []
+  if (comp) {
+    const seen = new Set<number>()
+    pd.faces.forEach(f => { const q = quad(f); for (let i = 0; i < q.length; i++) { const a = q[i], b = q[(i + 1) % q.length], k = a < b ? a * nV + b : b * nV + a; if (seen.has(k)) continue; seen.add(k); push(cage, P[a]); push(cage, P[b]) } })
+  }
+  setGeo(part('cage'), cage)
+
+  // faces (object + face mode)
+  const fpos: number[] = [], fcol: number[] = [], fidx: number[] = [], lpos: number[] = [], lcol: number[] = []
+  const line = (a: THREE.Vector3, b: THREE.Vector3, c: number[]) => { push(lpos, a); push(lpos, b); lcol.push(...c, ...c) }
+  if (mode === 'object' || mode === 'face') {
+    const sel = getFaceSel(root), list = sel.map(i => [i, C_SEL] as [number, number[]])
+    const aim = u.polyAim
+    if (aim != null && aim < pd.faces.length && !sel.includes(aim)) list.push([aim, C_AIM])
+    list.forEach(([fi, c]) => {
+      const q = quad(pd.faces[fi]), base = fpos.length / 3
+      q.forEach(vi => { push(fpos, P[vi]); fcol.push(...c) })
+      fidx.push(base, base + 1, base + 2); if (q.length > 3) fidx.push(base, base + 2, base + 3)
+      q.forEach((vi, i) => line(P[vi], P[q[(i + 1) % q.length]], c))
+    })
+  }
+  setGeo(part('fill'), fpos, fcol, fidx)
+
+  // edges
+  if (mode === 'edge') {
+    const m = kmap(pd), sel = getCompKeys(root, 'edge')
+    sel.forEach(k => { const [a, b] = k.split('~'); line(P[m.get(a)!], P[m.get(b)!], C_SEL) })
+    const ae = u.polyAimE as [number, number] | null
+    if (ae && u.polyAimFor === pd.keys && !sel.includes(edgeKey(pd.keys[ae[0]], pd.keys[ae[1]]))) line(P[ae[0]], P[ae[1]], C_AIM)
+  }
+  setGeo(part('sel'), lpos, lcol)
+
+  // vertices
+  const all: number[] = [], pp: number[] = [], pc: number[] = []
+  if (mode === 'vertex') {
+    P.forEach(v => push(all, v))
+    const m = kmap(pd), sel = getCompKeys(root, 'vertex')
+    sel.forEach(k => { push(pp, P[m.get(k)!]); pc.push(...C_SEL) })
+    const av = u.polyAimV as number | null
+    if (av != null && u.polyAimFor === pd.keys && !sel.includes(pd.keys[av])) { push(pp, P[av]); pc.push(...C_AIM) }
+  }
+  setGeo(part('pall'), all)
+  setGeo(part('psel'), pp, pc)
+
+  // loop-cut preview
+  setGeo(part('cut'), store.poly.loopCut && u.polyCut ? u.polyCut : [])
+  hl.userData.want = true
   hl.visible = true
 }
 
@@ -482,13 +916,15 @@ export function setFacePaint(root: any, key: string, name: string | null): boole
  * through the per-vertex aPUV attribute and blends over the base material.
  */
 const PT = 64, PPAD = 2, PS = PT - 2 * PPAD
-export interface PTile { c: Uint8Array; m: Uint8Array }
+/** One face's paint: up to 4 materials (palette ids in `ids`, 0 = free slot) with a weight (0..255) per texel and slot, RGBA-interleaved. The weights sum to <= 255; the rest shows the face's base material. */
+export interface PTile { w: Uint8Array; ids: Uint8Array }
+const newTile = (): PTile => ({ w: new Uint8Array(PT * PT * 4), ids: new Uint8Array(4) })
 const frozenTiles = new WeakSet<object>()
 
 interface PaintLayer {
   keys: string[]; T: number; pad: number; cols: number; AW: number; AH: number
-  cov: Uint8Array; mat: Uint8Array
-  covTex: THREE.DataTexture; matTex: THREE.DataTexture
+  w: Uint8Array
+  wTex: THREE.DataTexture
   ver: number; lib: number
 }
 
@@ -500,11 +936,11 @@ function atlasLayout(n: number) {
   return { T: 16, pad: 1, cols: 1, AW: 16, AH: 16 }
 }
 
-function makeAtlasTex(data: Uint8Array, w: number, h: number, smooth: boolean): THREE.DataTexture {
-  const t = new THREE.DataTexture(data as any, w, h, THREE.RedFormat, THREE.UnsignedByteType)
-  t.magFilter = smooth ? THREE.LinearFilter : THREE.NearestFilter
-  t.minFilter = smooth ? THREE.LinearMipmapLinearFilter : THREE.NearestFilter
-  t.generateMipmaps = smooth
+function makeAtlasTex(data: Uint8Array, w: number, h: number): THREE.DataTexture {
+  const t = new THREE.DataTexture(data as any, w, h, THREE.RGBAFormat, THREE.UnsignedByteType)
+  t.magFilter = THREE.LinearFilter
+  t.minFilter = THREE.LinearMipmapLinearFilter
+  t.generateMipmaps = true
   t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping
   t.unpackAlignment = 1
   t.needsUpdate = true
@@ -516,16 +952,16 @@ function libMap(u: any): number[] {
   return [0].concat((u.palette as string[]).map(n => { const i = matLib.index(n); return i >= 0 ? i + 1 : 0 }))
 }
 
-function blitTile(L: PaintLayer, fi: number, tile: PTile | undefined, lm: number[]) {
+function blitTile(L: PaintLayer, fi: number, tile: PTile | undefined) {
   const { T, pad, cols, AW } = L, S = T - 2 * pad, x0 = (fi % cols) * T, y0 = Math.floor(fi / cols) * T
   for (let py = 0; py < T; py++) {
     const ty = Math.max(0, Math.min(PT - 1, Math.round(((py - pad + 0.5) / S) * PS + PPAD - 0.5)))
     for (let px = 0; px < T; px++) {
-      const di = (y0 + py) * AW + x0 + px
-      if (!tile) { L.cov[di] = 0; L.mat[di] = 0; continue }
+      const di = ((y0 + py) * AW + x0 + px) * 4
+      if (!tile) { L.w[di] = L.w[di + 1] = L.w[di + 2] = L.w[di + 3] = 0; continue }
       const tx = Math.max(0, Math.min(PT - 1, Math.round(((px - pad + 0.5) / S) * PS + PPAD - 0.5)))
-      L.cov[di] = tile.c[ty * PT + tx]
-      L.mat[di] = lm[tile.m[ty * PT + tx]] || 0
+      const ti = (ty * PT + tx) * 4
+      L.w[di] = tile.w[ti]; L.w[di + 1] = tile.w[ti + 1]; L.w[di + 2] = tile.w[ti + 2]; L.w[di + 3] = tile.w[ti + 3]
     }
   }
 }
@@ -540,15 +976,14 @@ function syncPaint(root: any): PaintLayer {
   const sameKeys = !!L && L.keys.length === keys.length && L.keys.every((k, i) => k === keys[i])
   if (L && sameDims && sameKeys && L.T === lay.T && L.ver === u.paintVer && L.lib === matLib.version) return L
   if (!L || !sameDims) {
-    if (L) { L.covTex.dispose(); L.matTex.dispose() }
-    const cov = new Uint8Array(lay.AW * lay.AH), mat = new Uint8Array(lay.AW * lay.AH)
-    L = { keys, ...lay, cov, mat, covTex: makeAtlasTex(cov, lay.AW, lay.AH, true), matTex: makeAtlasTex(mat, lay.AW, lay.AH, false), ver: -1, lib: -1 }
+    if (L) L.wTex.dispose()
+    const w = new Uint8Array(lay.AW * lay.AH * 4)
+    L = { keys, ...lay, w, wTex: makeAtlasTex(w, lay.AW, lay.AH), ver: -1, lib: -1 }
   }
   L.keys = keys; L.T = lay.T; L.pad = lay.pad; L.cols = lay.cols
-  const lm = libMap(u)
-  for (let fi = 0; fi < keys.length; fi++) blitTile(L, fi, u.tiles.get(keys[fi]), lm)
+  for (let fi = 0; fi < keys.length; fi++) blitTile(L, fi, u.tiles.get(keys[fi]))
   L.ver = u.paintVer; L.lib = matLib.version
-  L.covTex.needsUpdate = true; L.matTex.needsUpdate = true
+  L.wTex.needsUpdate = true
   u.pl = L
   bindPaint(root)
   return L
@@ -558,8 +993,7 @@ function bindPaint(root: any) {
   const L: PaintLayer | undefined = root.userData.pl
   const sh: any = root.children[0].children[0].material.userData.shader
   if (!L || !sh) return
-  sh.uniforms.uPaintCov.value = L.covTex
-  sh.uniforms.uPaintMat.value = L.matTex
+  sh.uniforms.uPaintW.value = L.wTex
 }
 
 function paletteId(u: any, name: string): number {
@@ -640,6 +1074,18 @@ export function paintStamp(root: any, cam: THREE.Camera, vw: number, vh: number,
   const cl = new Float64Array(12)
   const lm = libMap(u)
   const touched: number[] = []
+  /** Slot of `pid` in the tile (allocating one; if all 4 are taken the least-used slot is evicted). */
+  const slotFor = (t: PTile): number => {
+    for (let k = 0; k < 4; k++) if (t.ids[k] === pid) return k
+    for (let k = 0; k < 4; k++) if (!t.ids[k]) { t.ids[k] = pid; return k }
+    const sum = [0, 0, 0, 0]
+    for (let i = 0; i < PT * PT; i++) for (let k = 0; k < 4; k++) sum[k] += t.w[i * 4 + k]
+    let e = 0
+    for (let k = 1; k < 4; k++) if (sum[k] < sum[e]) e = k
+    for (let i = 0; i < PT * PT; i++) t.w[i * 4 + e] = 0
+    t.ids[e] = pid
+    return e
+  }
   let changed = false
   const A = new THREE.Vector3(), N = new THREE.Vector3()
 
@@ -675,8 +1121,8 @@ export function paintStamp(root: any, cam: THREE.Camera, vw: number, vh: number,
 
     let tile: PTile | undefined = u.tiles.get(key)
     const edit = (): PTile => {
-      if (!tile) { tile = { c: new Uint8Array(PT * PT), m: new Uint8Array(PT * PT) }; u.tiles.set(key, tile) }
-      else if (frozenTiles.has(tile)) { tile = { c: tile.c.slice(), m: tile.m.slice() }; u.tiles.set(key, tile) }
+      if (!tile) { tile = newTile(); u.tiles.set(key, tile) }
+      else if (frozenTiles.has(tile)) { tile = { w: tile.w.slice(), ids: tile.ids.slice() }; u.tiles.set(key, tile) }
       return tile
     }
     let faceChanged = false
@@ -702,34 +1148,75 @@ export function paintStamp(root: any, cam: THREE.Camera, vw: number, vh: number,
         if (k <= 0) continue
         const cu = Math.min(3, Math.floor(Math.max(0, Math.min(0.999, fu)) * 4)), cv = Math.min(3, Math.floor(Math.max(0, Math.min(0.999, fv)) * 4))
         if (!visible(cu, cv)) continue
-        const idx = py * PT + px
+        const o4 = (py * PT + px) * 4
         if (erase) {
           if (!tile) continue
-          const cur = tile.c[idx]
-          if (!cur) continue
-          const t = edit(), nv = Math.round(cur * (1 - k / 255))
-          t.c[idx] = nv < 4 ? 0 : nv
-          if (!t.c[idx]) t.m[idx] = 0
+          let any = false
+          for (let c = 0; c < 4; c++) if (tile.w[o4 + c]) any = true
+          if (!any) continue
+          const t = edit(), f = 1 - k / 255
+          for (let c = 0; c < 4; c++) { const nv = Math.round(t.w[o4 + c] * f); t.w[o4 + c] = nv < 4 ? 0 : nv }
           faceChanged = true
         } else {
-          const cur = tile ? tile.c[idx] : 0
-          const same = !cur || tile!.m[idx] === pid
-          if (same && k <= cur) continue
+          let slot = -1
+          if (tile) for (let c = 0; c < 4; c++) if (tile.ids[c] === pid) slot = c
+          const cur = slot >= 0 ? tile!.w[o4 + slot] : 0
+          if (k <= cur) continue
           const t = edit()
-          // same material: coverage only grows. Different material: the new paint goes ON TOP of the old (over-composite)
-          t.c[idx] = same ? k : Math.min(255, Math.round(k + cur * (1 - k / 255)))
-          t.m[idx] = pid
+          if (slot < 0) slot = slotFor(t)
+          const c0 = t.w[o4 + slot]
+          // the target slot rises to k; every other slot is scaled down so the weights keep summing to <= 1
+          const sc = c0 >= 255 ? 0 : (255 - k) / (255 - c0)
+          for (let c = 0; c < 4; c++) if (c !== slot) { const nv = Math.round(t.w[o4 + c] * sc); t.w[o4 + c] = nv < 4 ? 0 : nv }
+          t.w[o4 + slot] = k
           faceChanged = true
         }
       }
+    }
+    if (faceChanged && erase && tile) { // free slots that no longer carry any weight
+      for (let c = 0; c < 4; c++) if (tile.ids[c]) { let any = false; for (let i = 0; i < PT * PT && !any; i++) if (tile.w[i * 4 + c]) any = true; if (!any) tile.ids[c] = 0 }
     }
     if (faceChanged) { touched.push(fi); changed = true }
   }
   if (!changed) return false
   u.paintVer++
-  touched.forEach(fi => blitTile(L, fi, u.tiles.get(L.keys[fi]), lm))
+  touched.forEach(fi => { blitTile(L, fi, u.tiles.get(L.keys[fi])); writeFaceIds(root, mesh.geometry, fi, u.tiles.get(L.keys[fi]), lm) })
   L.ver = u.paintVer; L.lib = matLib.version
-  L.covTex.needsUpdate = true; L.matTex.needsUpdate = true
+  L.wTex.needsUpdate = true
+  return true
+}
+
+const LOD_TRI_BUDGET = 1_500_000
+const lodFor = (dist: number) => dist < 1 ? 8 : dist < 2 ? 4 : dist < 4 ? 2 : 1
+const _box = new THREE.Box3()
+
+/**
+ * View-dependent density: the whole object is re-tessellated at 1x / 2x / 4x / 8x of the slider value as the
+ * camera gets closer (distance to the object's bounds), with hysteresis and a triangle budget. One level for the
+ * whole object keeps every shared edge identical, so displacement never cracks. Returns true if it rebuilt.
+ */
+export function autoLod(root: any, cam: THREE.Camera, force = false): boolean {
+  const u = root.userData
+  if (!u.poly || u.baked || !root.visible) return false
+  const now = performance.now()
+  if (!force && now - (u.lodT || 0) < 300) return false
+  u.lodT = now
+  const mesh: THREE.Mesh = root.children[0].children[0]
+  _box.setFromObject(mesh)
+  const dist = _box.distanceToPoint(cam.getWorldPosition(new THREE.Vector3()))
+  const cur: number = u.lod || 1
+  let next = cur
+  // go finer only once clearly inside the next band, coarser only once clearly outside it (bands must not overlap)
+  if (force) next = lodFor(dist)
+  else if (lodFor(dist * 1.15) > cur) next = lodFor(dist * 1.15)
+  else if (lodFor(dist * 0.85) < cur) next = lodFor(dist * 0.85)
+  // the triangle budget is re-checked every time (also when the level itself did not change), so the density
+  // slider, edits and the camera all feed the same decision
+  while (next > 1 && estimateTris(root, next) > LOD_TRI_BUDGET) next /= 2
+  if (next === cur) return false
+  u.lod = next
+  rebuild(root)
+  updateHighlight(root)
   return true
 }
 
@@ -826,14 +1313,6 @@ export function scaleFace(root: any, faceIdx: number, k: number) {
   Array.from(new Set(f)).forEach(vi => setPos(root, vi, pd.verts[vi].clone().sub(c).multiplyScalar(k).add(c)))
 }
 
-/** Flatten distortion: one face's corners (faceIdx) or the whole object (null). */
-export function flatten(root: any, faceIdx: number | null) {
-  const u = root.userData, pd: PolyData = u.polyData
-  if (faceIdx == null) { u.off.clear(); return }
-  const f = pd.faces[faceIdx]
-  if (f) f.forEach(vi => u.off.delete(pd.keys[vi]))
-}
-
 /** World-space step converted to local units for this root's scale. */
 export function worldStep(root: any, step = EXTRUDE_STEP): number {
   const s = root.scale
@@ -858,39 +1337,54 @@ function polyShader(root: any, mat: any) {
     shader.uniforms.uAlbedoArr = { value: matLib.albedo }
     shader.uniforms.uHeightArr = { value: matLib.height }
     shader.uniforms.uRoughArr = { value: matLib.rough }
-    shader.uniforms.uPaintCov = { value: u.pl ? u.pl.covTex : null }
-    shader.uniforms.uPaintMat = { value: u.pl ? u.pl.matTex : null }
+    shader.uniforms.uPaintW = { value: u.pl ? u.pl.wTex : null }
     shader.uniforms.uTile = { value: u.uvTile || 1 }
     shader.uniforms.uDispScale = { value: u.dispScale ?? 0.03 }
+    shader.uniforms.uBump = { value: u.bump ?? 1 }
+    shader.uniforms.uVtxStep = { value: 1 / ((u.tess || 1) * (u.lod || 1)) }
     const sc = root.scale || new THREE.Vector3(1, 1, 1)
     shader.uniforms.uScaleAvg = { value: (Math.abs(sc.x) + Math.abs(sc.y) + Math.abs(sc.z)) / 3 || 1 }
     shader.vertexShader = [
       'precision highp sampler2DArray;',
       'uniform sampler2DArray uHeightArr;',
-      'uniform sampler2D uPaintCov;',
-      'uniform sampler2D uPaintMat;',
+      'uniform sampler2D uPaintW;',
       'uniform float uDispScale;',
       'uniform float uTile;',
       'uniform float uScaleAvg;',
+      'uniform float uVtxStep;',
       'attribute float aMat;',
       'attribute vec2 aPUV;',
+      'attribute vec4 aPIds;',
+      'attribute vec3 aSN;',
+      'attribute float aEdge;',
       'attribute float aDMat;',
+      'varying vec4 vPIds;',
       'varying float vMat;',
       'varying vec2 vPUV;',
       'varying vec3 vWorldPos;',
     ].join(NL) + NL + shader.vertexShader
-      .replace('#include <uv_vertex>', '#include <uv_vertex>' + NL + TB + 'vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;' + NL + TB + 'vMat = aMat;' + NL + TB + 'vPUV = aPUV;')
+      .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = aSN;')
+      .replace('#include <uv_vertex>', '#include <uv_vertex>' + NL + TB + 'vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;' + NL + TB + 'vMat = aMat;' + NL + TB + 'vPUV = aPUV;' + NL + TB + 'vPIds = aPIds;')
       .replace('#include <begin_vertex>', ['#include <begin_vertex>',
         '  #ifdef HAS_LIB',
-        '  float pCovV = texture2D(uPaintCov, aPUV).r;',
-        '  float pMatV = floor(texture2D(uPaintMat, aPUV).r * 255.0 + 0.5) - 1.0;',
-        '  bool pOnV = pCovV > 0.004 && pMatV > -0.5;',
-        '  if (aDMat > -0.5 || pOnV) {',
+        '  vec4 pwV = texture2D(uPaintW, aPUV);',
+        '  if (aEdge > 0.5) pwV = vec4(0.0);',
+        '  float pSumV = pwV.r + pwV.g + pwV.b + pwV.a;',
+        '  if (pSumV > 1.0) pwV /= pSumV;',
+        '  if (aDMat > -0.5 || pSumV > 0.004) {',
         '    vec3 wP = (modelMatrix * vec4(position, 1.0)).xyz;',
         '    vec3 anN = abs(normal);',
         '    vec2 duv = (anN.x >= anN.y && anN.x >= anN.z ? wP.zy : (anN.y >= anN.z ? wP.xz : wP.xy)) * uTile;',
-        '    float hh = aDMat > -0.5 ? texture(uHeightArr, vec3(duv, floor(aDMat + 0.5))).r : 0.5;',
-        '    if (pOnV) hh = mix(hh, texture(uHeightArr, vec3(duv, pMatV)).r, pCovV);',
+        '    float hLod = max(0.0, log2(uVtxStep * uTile * 1024.0 * 0.5));', // low-pass the height map to what one vertex spacing can represent (no aliasing noise)
+        '    float hh = aDMat > -0.5 ? textureLod(uHeightArr, vec3(duv, floor(aDMat + 0.5)), hLod).r : 0.5;',
+        '    if (pSumV > 0.004) {',
+        '      float wsV = min(pSumV, 1.0); float hp = hh * (1.0 - wsV);',
+        '      if (pwV.r > 0.002 && aPIds.x > -0.5) hp += pwV.r * textureLod(uHeightArr, vec3(duv, aPIds.x), hLod).r;',
+        '      if (pwV.g > 0.002 && aPIds.y > -0.5) hp += pwV.g * textureLod(uHeightArr, vec3(duv, aPIds.y), hLod).r;',
+        '      if (pwV.b > 0.002 && aPIds.z > -0.5) hp += pwV.b * textureLod(uHeightArr, vec3(duv, aPIds.z), hLod).r;',
+        '      if (pwV.a > 0.002 && aPIds.w > -0.5) hp += pwV.a * textureLod(uHeightArr, vec3(duv, aPIds.w), hLod).r;',
+        '      hh = hp;',
+        '    }',
         '    transformed += normal * (hh - 0.5) * uDispScale / uScaleAvg;',
         '  }',
         '  #endif'].join(NL))
@@ -898,9 +1392,12 @@ function polyShader(root: any, mat: any) {
       'precision highp sampler2DArray;',
       'uniform sampler2DArray uAlbedoArr;',
       'uniform sampler2DArray uRoughArr;',
-      'uniform sampler2D uPaintCov;',
-      'uniform sampler2D uPaintMat;',
+      'uniform sampler2D uPaintW;',
+      'uniform sampler2DArray uHeightArr;',
+      'uniform float uDispScale;',
+      'uniform float uBump;',
       'uniform float uTile;',
+      'varying vec4 vPIds;',
       'varying float vMat;',
       'varying vec2 vPUV;',
       'varying vec3 vWorldPos;',
@@ -908,28 +1405,64 @@ function polyShader(root: any, mat: any) {
       .replace('#include <map_fragment>', ['{',
         '  vec3 base = vec3(0.604, 0.627, 0.651);',
         '  #ifdef HAS_LIB',
-        '  float pCov = texture2D(uPaintCov, vPUV).r;',
-        '  float pMat = floor(texture2D(uPaintMat, vPUV).r * 255.0 + 0.5) - 1.0;',
-        '  bool pOn = pCov > 0.004 && pMat > -0.5;',
-        '  if (vMat > -0.5 || pOn) {',
+        '  vec4 pw = texture2D(uPaintW, vPUV);',
+        '  float pSum = pw.r + pw.g + pw.b + pw.a;',
+        '  if (pSum > 1.0) pw /= pSum;',
+        '  if (vMat > -0.5 || pSum > 0.004) {',
         '    vec3 anN = abs(normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos))));',
         '    vec2 duv = (anN.x >= anN.y && anN.x >= anN.z ? vWorldPos.zy : (anN.y >= anN.z ? vWorldPos.xz : vWorldPos.xy)) * uTile;',
         '    if (vMat > -0.5) base = pow(texture(uAlbedoArr, vec3(duv, floor(vMat + 0.5))).rgb, vec3(2.2));',
-        '    if (pOn) base = mix(base, pow(texture(uAlbedoArr, vec3(duv, pMat)).rgb, vec3(2.2)), pCov);',
+        '    if (pSum > 0.004) {',
+        '      vec3 acc = base * (1.0 - min(pSum, 1.0));',
+        '      if (pw.r > 0.002 && vPIds.x > -0.5) acc += pw.r * pow(texture(uAlbedoArr, vec3(duv, floor(vPIds.x + 0.5))).rgb, vec3(2.2));',
+        '      if (pw.g > 0.002 && vPIds.y > -0.5) acc += pw.g * pow(texture(uAlbedoArr, vec3(duv, floor(vPIds.y + 0.5))).rgb, vec3(2.2));',
+        '      if (pw.b > 0.002 && vPIds.z > -0.5) acc += pw.b * pow(texture(uAlbedoArr, vec3(duv, floor(vPIds.z + 0.5))).rgb, vec3(2.2));',
+        '      if (pw.a > 0.002 && vPIds.w > -0.5) acc += pw.a * pow(texture(uAlbedoArr, vec3(duv, floor(vPIds.w + 0.5))).rgb, vec3(2.2));',
+        '      base = acc;',
+        '    }',
         '  }',
         '  #endif',
         '  diffuseColor.rgb *= base;',
         '}'].join(NL))
+      .replace('#include <normal_fragment_begin>', ['#include <normal_fragment_begin>',
+        '#if defined(HAS_LIB) && !defined(POLY_UNLIT)',
+        'if (uBump > 0.0 && uDispScale > 0.0) {',
+        '  vec3 anB = abs(normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos))));',
+        '  vec2 duvB = (anB.x >= anB.y && anB.x >= anB.z ? vWorldPos.zy : (anB.y >= anB.z ? vWorldPos.xz : vWorldPos.xy)) * uTile;',
+        '  vec4 pwB = texture2D(uPaintW, vPUV);',
+        '  float pSB = pwB.r + pwB.g + pwB.b + pwB.a;',
+        '  if (pSB > 1.0) pwB /= pSB;',
+        '  float wsB = min(pSB, 1.0);',
+        '  float hB = (vMat > -0.5 ? texture(uHeightArr, vec3(duvB, floor(vMat + 0.5))).r : 0.5) * (1.0 - wsB);',
+        '  if (pwB.r > 0.002 && vPIds.x > -0.5) hB += pwB.r * texture(uHeightArr, vec3(duvB, floor(vPIds.x + 0.5))).r;',
+        '  if (pwB.g > 0.002 && vPIds.y > -0.5) hB += pwB.g * texture(uHeightArr, vec3(duvB, floor(vPIds.y + 0.5))).r;',
+        '  if (pwB.b > 0.002 && vPIds.z > -0.5) hB += pwB.b * texture(uHeightArr, vec3(duvB, floor(vPIds.z + 0.5))).r;',
+        '  if (pwB.a > 0.002 && vPIds.w > -0.5) hB += pwB.a * texture(uHeightArr, vec3(duvB, floor(vPIds.w + 0.5))).r;',
+        '  vec2 dH = vec2(dFdx(hB), dFdy(hB)) * uDispScale * uBump;',
+        '  vec3 sX = dFdx(-vViewPosition), sY = dFdy(-vViewPosition);',
+        '  vec3 R1 = cross(sY, normal), R2 = cross(normal, sX);',
+        '  float detB = dot(sX, R1) * faceDirection;',
+        '  vec3 grad = sign(detB) * (dH.x * R1 + dH.y * R2);',
+        '  normal = normalize(abs(detB) * normal - grad);',
+        '}',
+        '#endif'].join(NL))
       .replace('#include <roughnessmap_fragment>', ['float roughnessFactor = roughness;',
         '#ifdef HAS_LIB',
-        'float pCovR = texture2D(uPaintCov, vPUV).r;',
-        'float pMatR = floor(texture2D(uPaintMat, vPUV).r * 255.0 + 0.5) - 1.0;',
-        'bool pOnR = pCovR > 0.004 && pMatR > -0.5;',
-        'if (vMat > -0.5 || pOnR) {',
+        'vec4 pwR = texture2D(uPaintW, vPUV);',
+        'float pSumR = pwR.r + pwR.g + pwR.b + pwR.a;',
+        'if (pSumR > 1.0) pwR /= pSumR;',
+        'if (vMat > -0.5 || pSumR > 0.004) {',
         '  vec3 anN = abs(normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos))));',
         '  vec2 duv = (anN.x >= anN.y && anN.x >= anN.z ? vWorldPos.zy : (anN.y >= anN.z ? vWorldPos.xz : vWorldPos.xy)) * uTile;',
         '  float rf = vMat > -0.5 ? texture(uRoughArr, vec3(duv, floor(vMat + 0.5))).r : 1.0;',
-        '  if (pOnR) rf = mix(rf, texture(uRoughArr, vec3(duv, pMatR)).r, pCovR);',
+        '  if (pSumR > 0.004) {',
+        '    float rp = rf * (1.0 - min(pSumR, 1.0));',
+        '    if (pwR.r > 0.002 && vPIds.x > -0.5) rp += pwR.r * texture(uRoughArr, vec3(duv, floor(vPIds.x + 0.5))).r;',
+        '    if (pwR.g > 0.002 && vPIds.y > -0.5) rp += pwR.g * texture(uRoughArr, vec3(duv, floor(vPIds.y + 0.5))).r;',
+        '    if (pwR.b > 0.002 && vPIds.z > -0.5) rp += pwR.b * texture(uRoughArr, vec3(duv, floor(vPIds.z + 0.5))).r;',
+        '    if (pwR.a > 0.002 && vPIds.w > -0.5) rp += pwR.a * texture(uRoughArr, vec3(duv, floor(vPIds.w + 0.5))).r;',
+        '    rf = rp;',
+        '  }',
         '  roughnessFactor *= rf;',
         '}',
         '#endif'].join(NL))
@@ -970,7 +1503,7 @@ export function applyShading(root: any, mode: string, wire: boolean, env: number
 }
 
 /** Live-update a triplanar uniform (tile / displacement scale / scale factor). */
-export function setUniform(root: any, name: 'uTile' | 'uDispScale' | 'uScaleAvg', v: number) {
+export function setUniform(root: any, name: 'uTile' | 'uDispScale' | 'uScaleAvg' | 'uBump', v: number) {
   const sh: any = root.children[0].children[0].material.userData.shader
   if (sh && sh.uniforms[name]) sh.uniforms[name].value = v
 }
@@ -981,7 +1514,7 @@ export function serializePoly(root: any) {
   return {
     cells: Array.from(u.cells.values() as Iterable<number[]>).map(c => c.slice()),
     off: Array.from(u.off.entries() as Iterable<[string, number[]]>).map(([k, o]) => [k, o.slice()]),
-    tess: u.tess, uvTile: u.uvTile, dispScale: u.dispScale, rough: u.rough,
+    tess: u.tess, uvTile: u.uvTile, dispScale: u.dispScale, rough: u.rough, bump: u.bump, crease: u.crease,
     paint: Array.from(u.paint.entries() as Iterable<[string, string]>),
     // paint tiles are shared with the undo history, never copied: they are frozen here and cloned on the next edit
     tiles: Array.from(u.tiles.entries() as Iterable<[string, PTile]>).filter(([k]) => u.polyData.fmap.has(k)).map(([k, t]) => { frozenTiles.add(t); return [k, t] }),
@@ -995,7 +1528,7 @@ const unb64 = (t: string) => { const s = atob(t), a = new Uint8Array(s.length); 
 /** serializePoly as a JSON string (paint tiles base64-encoded) — for project files. */
 export function polyToJSON(root: any): string {
   const d: any = serializePoly(root)
-  d.tiles = d.tiles.filter(([, t]: [string, PTile]) => t.c.some(v => v)).map(([k, t]: [string, PTile]) => [k, { c: b64(t.c), m: b64(t.m) }])
+  d.tiles = d.tiles.filter(([, t]: [string, PTile]) => t.w.some(v => v)).map(([k, t]: [string, PTile]) => [k, { w: b64(t.w), ids: b64(t.ids) }])
   return JSON.stringify(d)
 }
 
@@ -1030,6 +1563,17 @@ function legacyCells(d: any): number[][] {
   return out.length ? out : [[0, 0, 0]]
 }
 
+/** Old single-layer tiles (coverage + one material id per texel) → 4-slot weights (the 4 most used materials survive). */
+function legacyTile(c: Uint8Array, m: Uint8Array): PTile {
+  const cnt = new Map<number, number>()
+  for (let i = 0; i < c.length; i++) if (c[i] && m[i]) cnt.set(m[i], (cnt.get(m[i]) || 0) + c[i])
+  const top = Array.from(cnt.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4).map(e => e[0])
+  const t = newTile()
+  top.forEach((id, k) => { t.ids[k] = id })
+  for (let i = 0; i < c.length; i++) { const k = top.indexOf(m[i]); if (c[i] && k >= 0) t.w[i * 4 + k] = c[i] }
+  return t
+}
+
 /** Rebuild a poly object from serialized data (positions only — maps reloaded separately). */
 export function deserializePoly(root: any, d: any) {
   const u = root.userData
@@ -1038,12 +1582,14 @@ export function deserializePoly(root: any, d: any) {
   u.off = new Map((d.off || []).map(([k, o]: [string, number[]]) => [k, o.slice()] as [string, number[]]))
   u.paint = new Map((d.paint || []).map(([k, n]: [string, string]) => [k, n] as [string, string]))
   u.tiles = new Map((d.tiles || []).map(([k, t]: [string, any]) => {
-    const tile: PTile = typeof t.c === 'string' ? { c: unb64(t.c), m: unb64(t.m) } : t
+    const tile: PTile = t.c !== undefined ? legacyTile(typeof t.c === 'string' ? unb64(t.c) : t.c, typeof t.m === 'string' ? unb64(t.m) : t.m)
+      : (typeof t.w === 'string' ? { w: unb64(t.w), ids: unb64(t.ids) } : t)
     frozenTiles.add(tile) // history snapshots share these arrays, so they are copy-on-write from here on
     return [k, tile] as [string, PTile]
   }))
   u.palette = (d.palette || []).slice()
   u.paintVer = (u.paintVer || 0) + 1
+  u.bump = d.bump ?? 1; u.crease = d.crease ?? 40
   u.tess = d.tess; u.uvTile = Math.min(2, Math.max(0.2, d.uvTile ?? 1)); u.dispScale = Math.min(d.dispScale ?? 0.03, 0.2)
   const mat: any = root.children[0].children[0].material
   if (d.rough != null) { u.rough = d.rough; mat.roughness = d.rough }
@@ -1063,12 +1609,12 @@ export function clonePoly(src: any): any {
 
 // ---------- bake (export) ----------
 
-const tileIdx = (fu: number, fv: number) => Math.max(0, Math.min(PT - 1, Math.round(fv * PS + PPAD - 0.5))) * PT + Math.max(0, Math.min(PT - 1, Math.round(fu * PS + PPAD - 0.5)))
-/** Bilinear paint coverage (0..255) of a tile at face-local (fu, fv). */
-function tileCov(t: PTile, fu: number, fv: number): number {
+/** Bilinear weight (0..255) of paint slot `slot` of a tile at face-local (fu, fv). */
+function tileW(t: PTile, slot: number, fu: number, fv: number): number {
   const x = Math.max(0, Math.min(PT - 1, fu * PS + PPAD - 0.5)), y = Math.max(0, Math.min(PT - 1, fv * PS + PPAD - 0.5))
   const x0 = Math.floor(x), y0 = Math.floor(y), x1 = Math.min(PT - 1, x0 + 1), y1 = Math.min(PT - 1, y0 + 1), ax = x - x0, ay = y - y0
-  return (t.c[y0 * PT + x0] * (1 - ax) + t.c[y0 * PT + x1] * ax) * (1 - ay) + (t.c[y1 * PT + x0] * (1 - ax) + t.c[y1 * PT + x1] * ax) * ay
+  const g = (xx: number, yy: number) => t.w[(yy * PT + xx) * 4 + slot]
+  return (g(x0, y0) * (1 - ax) + g(x1, y0) * ax) * (1 - ay) + (g(x0, y1) * (1 - ax) + g(x1, y1) * ax) * ay
 }
 
 const FLAT = [154, 160, 166]
@@ -1092,9 +1638,11 @@ export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCa
   const LY = faceLayers(root)
 
   // pass 1 (welded): smooth normals + displacement owner per position
+  noLod = true
   const b = build(root, true)
   // pass 2 (loose): one vertex per face corner, so every face can own its UV tile
   const L = build(root, false).w
+  noLod = false
   const nv = L.kid.length
   const P = new Float32Array(L.pos)
   const V = new THREE.Vector3(), Wp = new THREE.Vector3(), N = new THREE.Vector3()
@@ -1104,15 +1652,20 @@ export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCa
     if (!u.dispScale) continue
     const pt: PTile | undefined = u.tiles.get(ck(pd.meta[fi].c[0], pd.meta[fi].c[1], pd.meta[fi].c[2]) + '#' + pd.meta[fi].d)
     const fu = L.fuv[v * 2], fv = L.fuv[v * 2 + 1]
-    const pk = pt ? tileCov(pt, fu, fv) / 255 : 0, pmi = pk > 0.004 ? lmapD[pt!.m[tileIdx(fu, fv)]] - 1 : -1
-    if (o < 0 && pmi < 0) continue
+    const pws = [0, 0, 0, 0], pls = [-1, -1, -1, -1]
+    let psum = 0
+    const onEdge = fu < 1e-4 || fu > 1 - 1e-4 || fv < 1e-4 || fv > 1 - 1e-4 // seam vertices: base displacement only (matches the viewport)
+    if (pt && !onEdge) for (let c = 0; c < 4; c++) { const l = pt.ids[c] ? lmapD[pt.ids[c]] - 1 : -1; if (l >= 0) { pws[c] = tileW(pt, c, fu, fv) / 255; pls[c] = l; psum += pws[c] } }
+    if (psum > 1) for (let c = 0; c < 4; c++) pws[c] /= psum
+    psum = Math.min(1, psum)
+    if (o < 0 && psum < 0.004) continue
     N.set(b.nrm[k * 3], b.nrm[k * 3 + 1], b.nrm[k * 3 + 2])
     Wp.fromArray(L.pos, v * 3).applyMatrix4(MW)
     const ax = Math.abs(N.x), ay = Math.abs(N.y), az = Math.abs(N.z)
     const du = ax >= ay && ax >= az ? Wp.z : Wp.x
     const dv = ax >= ay && ax >= az ? Wp.y : (ay >= az ? Wp.z : Wp.y)
     let h = o >= 0 ? sample(matLib.cpuH[o], 1, 0, du * tile, dv * tile) / 255 : 0.5
-    if (pmi >= 0) h = h * (1 - pk) + pk * sample(matLib.cpuH[pmi], 1, 0, du * tile, dv * tile) / 255
+    if (psum >= 0.004) { let hp = h * (1 - psum); for (let c = 0; c < 4; c++) if (pls[c] >= 0 && pws[c] > 0.002) hp += pws[c] * sample(matLib.cpuH[pls[c]], 1, 0, du * tile, dv * tile) / 255; h = hp }
     V.fromArray(P, v * 3).addScaledVector(N, (h - 0.5) * dScale)
     V.toArray(P, v * 3)
   }
@@ -1192,8 +1745,12 @@ export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCa
     for (let py = 0; py < T; py++) for (let px = 0; px < T; px++) {
       const fu = (px - PAD + 0.5) / S, fv = (py - PAD + 0.5) / S // outside [0,1] = padding (extrapolated)
       let r = FLAT[0], g = FLAT[1], bl = FLAT[2], ro = baseRough
-      const pk = ptile ? tileCov(ptile, fu, fv) : 0, ov = pk > 0 ? lmap[ptile!.m[tileIdx(fu, fv)]] - 1 : -1
-      if (m >= 0 || ov >= 0) {
+      const pws = [0, 0, 0, 0], pls = [-1, -1, -1, -1]
+      let psum = 0
+      if (ptile) for (let c = 0; c < 4; c++) { const l = ptile.ids[c] ? lmap[ptile.ids[c]] - 1 : -1; if (l >= 0) { pws[c] = tileW(ptile, c, fu, fv) / 255; pls[c] = l; psum += pws[c] } }
+      if (psum > 1) for (let c = 0; c < 4; c++) pws[c] /= psum
+      psum = Math.min(1, psum)
+      if (m >= 0 || psum > 0.004) {
         Pw.copy(quadPoint(pd, o, fu, fv)).applyMatrix4(MW)
         const tu = (X === 0 ? Pw.z : Pw.x) * tile, tv = (X === 1 ? Pw.z : Pw.y) * tile
         let rf = 1
@@ -1201,14 +1758,16 @@ export function bakePoly(root: any): { geo: THREE.BufferGeometry; albedo: HTMLCa
           r = sample(matLib.cpuA[m], 4, 0, tu, tv); g = sample(matLib.cpuA[m], 4, 1, tu, tv); bl = sample(matLib.cpuA[m], 4, 2, tu, tv)
           rf = sample(matLib.cpuR[m], 1, 0, tu, tv) / 255
         }
-        if (ov >= 0) { // masked overlay: same blend as the viewport shader (colour mixed in linear light)
-          const k = pk / 255
-          if (k > 0) {
-            const lin = (c: number) => Math.pow(c / 255, 2.2), enc = (c: number) => 255 * Math.pow(c, 1 / 2.2)
-            const r2 = sample(matLib.cpuA[ov], 4, 0, tu, tv), g2 = sample(matLib.cpuA[ov], 4, 1, tu, tv), b2 = sample(matLib.cpuA[ov], 4, 2, tu, tv)
-            r = enc(lin(r) * (1 - k) + lin(r2) * k); g = enc(lin(g) * (1 - k) + lin(g2) * k); bl = enc(lin(bl) * (1 - k) + lin(b2) * k)
-            rf = rf * (1 - k) + k * sample(matLib.cpuR[ov], 1, 0, tu, tv) / 255
+        if (psum > 0.004) { // weighted paint layers: same blend as the viewport shader (colour mixed in linear light)
+          const lin = (c: number) => Math.pow(c / 255, 2.2), enc = (c: number) => 255 * Math.pow(c, 1 / 2.2)
+          let lr = lin(r) * (1 - psum), lg = lin(g) * (1 - psum), lb = lin(bl) * (1 - psum), rr = rf * (1 - psum)
+          for (let c = 0; c < 4; c++) {
+            const k = pws[c], ov = pls[c]
+            if (ov < 0 || k <= 0.002) continue
+            lr += lin(sample(matLib.cpuA[ov], 4, 0, tu, tv)) * k; lg += lin(sample(matLib.cpuA[ov], 4, 1, tu, tv)) * k; lb += lin(sample(matLib.cpuA[ov], 4, 2, tu, tv)) * k
+            rr += k * sample(matLib.cpuR[ov], 1, 0, tu, tv) / 255
           }
+          r = enc(lr); g = enc(lg); bl = enc(lb); rf = rr
         }
         ro = baseRough * rf
       }

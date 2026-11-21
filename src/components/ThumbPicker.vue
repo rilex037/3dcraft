@@ -35,7 +35,7 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: string): void }>()
         :title="n"
         @click="emit('update:modelValue', n)"
       >
-        <img v-if="thumbs[i]" :src="thumbs[i]" :alt="n" width="64" height="64" draggable="false" />
+        <img v-if="thumbs[i]" :src="thumbs[i]" :alt="n" width="32" height="32" draggable="false" />
         <span v-else>{{ n }}</span>
       </button>
     </template>
@@ -43,12 +43,12 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: string): void }>()
 </template>
 
 <style scoped>
-.tp{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;max-height:152px;overflow:auto;padding:1px}
-.tp-empty{grid-column:1/-1;color:var(--mut)}
-.tp-tile{aspect-ratio:1;width:100%;padding:0;border:2px solid transparent;border-radius:6px;overflow:hidden;display:flex;align-items:center;justify-content:center;background:var(--bg);outline:1px solid var(--line);outline-offset:-1px}
+.tp{display:flex;flex-wrap:wrap;gap:3px;padding:1px}
+.tp-empty{width:100%;color:var(--mut)}
+.tp-tile{width:32px;height:32px;flex:0 0 32px;padding:0;border:2px solid transparent;border-radius:4px;overflow:hidden;display:flex;align-items:center;justify-content:center;background:var(--bg);outline:1px solid var(--line);outline-offset:-1px}
 .tp-tile img{width:100%;height:100%;object-fit:cover;display:block;image-rendering:auto}
 .tp-tile span{font-size:10px;color:var(--mut);word-break:break-all;padding:2px}
 .tp-tile.on{border-color:var(--acc);outline-color:var(--acc)}
-.tp-none{font-size:20px;color:var(--mut);border-style:dashed;border-color:var(--line)}
+.tp-none{font-size:14px;color:var(--mut);border-style:dashed;border-color:var(--line)}
 .tp-none.on{border-style:solid;border-color:var(--acc)}
 </style>

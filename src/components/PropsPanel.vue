@@ -15,8 +15,10 @@ import TransformBox from './TransformBox.vue'
  *    SelectionBox) + material sliders (roughness, metalness, emission; PBR only)
  *  - lights: color / intensity / range / cone
  *  - block meshes: shading selector + object-wide properties (tessellation,
- *    UV tile, displacement, roughness) in their own section, separate from the
- *    toolkit on the left
+ *    UV tile, displacement, bump, smooth angle, roughness) in their own
+ *    section, separate from the toolkit on the left. Bump / smooth angle are
+ *    block-mesh-only (voxel shader uniforms); they do nothing on imported
+ *    models or images, so they are not shown there.
  */
 const eng = () => getEngine()
 const p = store.poly
@@ -99,6 +101,8 @@ function delLight() { const e = eng(); e.sel && e.remove(e.sel); e.commit() }
 const onTess = () => eng().polySet('tess', p.tess)
 const onTile = () => eng().polySet('uvTile', +p.uvTile)
 const onDisp = () => eng().polySet('dispScale', +p.dispScale)
+const onBump = () => eng().polySet('bump', +p.bump)
+const onCrease = () => eng().polySet('crease', +p.crease)
 const onRough = () => eng().polySet('rough', +p.rough)
 </script>
 
@@ -187,6 +191,10 @@ const onRough = () => eng().polySet('rough', +p.rough)
       <input type="range" id="uvtile" min="0.2" max="2" step="0.1" v-model="p.uvTile" @change="onTile" />
       <label>Displacement <span>{{ p.dispScale }}</span></label>
       <input type="range" id="disps" min="0" max="0.2" step="0.01" v-model="p.dispScale" @change="onDisp" />
+      <label title="Scales the lighting from material height maps (needs displacement > 0)">Bump (lighting from height) <span>{{ p.bump }}</span></label>
+      <input type="range" id="bump" min="0" max="4" step="0.1" v-model="p.bump" @change="onBump" />
+      <label title="Smooth shading only across faces closer than this angle; 0 = fully faceted">Smooth angle <span>{{ p.crease }}°</span></label>
+      <input type="range" id="crease" min="0" max="180" step="5" v-model="p.crease" @change="onCrease" />
       <template v-if="store.selMode === 'pbr'">
         <label>Roughness <span>{{ p.rough }}</span></label>
         <input type="range" id="rough" min="0" max="1" step="0.05" v-model="p.rough" @change="onRough" />
