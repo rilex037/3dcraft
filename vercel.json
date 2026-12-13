@@ -1,0 +1,8 @@
+{
+  "headers": [
+    {
+      "source": "/materials.3dmat",
+      "headers": [{ "key": "Access-Control-Allow-Origin", "value": "*" }]
+    }
+  ]
+}
